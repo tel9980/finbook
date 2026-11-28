@@ -7,9 +7,11 @@
 //! 业务代码在 lib 目标（finweb::handlers / finweb::state），本文件只做启动装配。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::Router;
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use finweb::handlers;
@@ -146,6 +148,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 导出计划任务：每 60s 轮询（到期即写 books_dir/exports/，同日去重）
+    //
+    // 顺手每周跑一次 `ANALYZE`：不刷新统计信息，账套用两年之后优化器还在按
+    // 建库时的基数选索引，症状是「越用越慢」而 EXPLAIN 看起来仍然有索引。
+    // 这里不单独起定时器 —— 60s 一次的循环本来就在逐个打开账套，借这一趟
+    // 判一次「该不该跑」几乎零成本；真跑的那一次才真正扫表。
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -167,6 +174,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ) {
                                     error!(schedule = s.id, error = %e, "导出计划任务执行失败");
                                 }
+                            }
+                        }
+                        match db.analyze_if_due(ANALYZE_EVERY_HOURS) {
+                            Ok(true) => info!(book = %key, "已刷新查询计划统计（ANALYZE）"),
+                            Ok(false) => {}
+                            Err(e) => {
+                                error!(book = %key, error = %e, "ANALYZE 失败（只影响优化器选索引，不影响数据）");
                             }
                         }
                     }
@@ -225,6 +239,14 @@ async fn shutdown_signal() {
     println!("收到关闭信号，等待进行中的请求完成...");
 }
 
+/// 账套 `ANALYZE` 的间隔：一周。
+///
+/// 太短没必要（统计信息的变化以「万行」为量级才有意义，一天之内几乎不动），
+/// 太长则吃不到「录入量上一个台阶」之后的优化。一周是「几万张凭证以内的账套
+/// 都能被及时跟上」的折中；单次 `ANALYZE` 对中等账套是几十毫秒级，
+/// 在 60s 轮询里跑一次完全不影响服务。
+const ANALYZE_EVERY_HOURS: i64 = 24 * 7;
+
 /// 默认工作期间：当前月份（ymm）
 fn default_period() -> i32 {
     use chrono::Datelike;
@@ -240,6 +262,13 @@ fn default_period() -> i32 {
 fn build_app(state: std::sync::Arc<WebState>) -> Router {
     handlers::router(state)
         .layer(TraceLayer::new_for_http())
+        // 超时兜底：findweb 的 handler 大多在 async 上下文里直接调同步 SQLite
+        // （全仓 484 处 `findb::*` 同步调用、9 处 spawn_blocking）。一条慢查询
+        // 就会把 worker 线程占住，而 tokio 默认 worker 数 = CPU 核数，几个慢请求
+        // 就能让整个服务失去响应，前端表现为「整个系统卡死」。
+        // 30s 上限远超任何正常请求（实测最重的首页 185ms），只在异常路径上触发；
+        // 到点回 408 而不是无限等，让客户端能重试、让日志能定位。
+        .layer(TimeoutLayer::new(Duration::from_secs(30)))
         // 最外层兜 panic：即使某条请求路径上的 unwrap 触发，也只返回 500，不拖垮进程
         .layer(CatchPanicLayer::new())
 }

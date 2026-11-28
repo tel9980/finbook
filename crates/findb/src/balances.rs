@@ -1102,20 +1102,41 @@ fn begin_balance_of(db: &Db, account: &str) -> DbResult<Money> {
 /// 科目明细账：期初（from 之前累计）+ from..to 分录逐笔运行余额。
 /// 口径：**status = 'posted' 已记账**（与试算平衡 H-3 完全一致——草稿/已审未记账不进）；
 /// 余额 = 借 − 贷 累计（贷余为负）。返回 (期初余额, 明细行)。
+/// 科目明细「期初」查询（`account_detail` 的期初段）。
+///
+/// 期间条件必须用本表的 `e.period`（`voucher.period` 的冗余副本，落库时同步写入），
+/// 不能用 JOIN 来的 `v.period` —— 这正是 v60 复合索引
+/// `idx_entry_acct_period(account_code, period)` 能被选中的前提。
+///
+/// 提成 `pub(crate)` 常量是为了让 `schema` 的规划测试直接引用同一份 SQL：
+/// 测试里另抄一遍，改代码时就会悄悄漂移，而功能测试照样全绿（结果一样，只是慢）。
+pub(crate) const ACCT_BEGIN_SQL: &str = "SELECT e.debit, e.credit FROM voucher_entry e
+     JOIN voucher v ON v.id = e.voucher_id
+     WHERE e.account_code = ?1 AND e.period < ?2 AND v.status = 'posted'";
+
+/// 科目明细「本期发生额」查询，与 [`ACCT_BEGIN_SQL`] 同口径同索引。
+pub(crate) const ACCT_DETAIL_SQL: &str =
+    "SELECT v.date, v.id, v.no, v.word, v.memo, v.status, e.summary, e.debit, e.credit
+     FROM voucher_entry e
+     JOIN voucher v ON v.id = e.voucher_id
+     WHERE e.account_code = ?1 AND e.period BETWEEN ?2 AND ?3 AND v.status = 'posted'
+     ORDER BY e.period, v.date, v.id, e.line";
+
 pub fn account_detail(
     db: &Db,
     account: &str,
     from: Period,
     to: Period,
 ) -> DbResult<(Money, Vec<AcctDetailRow>)> {
-    // 期初 = 期初余额表（begin_balance）+ from 之前的已记账分录，两者与账簿同口径
+    // 期初 = 期初余额表（begin_balance）+ from 之前的已记账分录，两者与账簿同口径。
+    //
+    // 期间条件走本表的 `e.period`（voucher.period 的冗余副本，落库时同步写入），
+    // 不用 JOIN 来的 `v.period`：这样 `idx_entry_acct_period(account_code, period)`
+    // 能把「科目 + 期间区间」一次定位，不必先按科目取全期间再逐行回表（v60）。
+    // JOIN 仍然保留——`v.status='posted'` 要它。
     let mut begin = begin_balance_of(db, account)?;
     // 逐行文本汇总，与 batch_balance 同模式（绝不 SQL SUM）
-    let mut st = db.conn().prepare(
-        "SELECT e.debit, e.credit FROM voucher_entry e
-         JOIN voucher v ON v.id = e.voucher_id
-         WHERE e.account_code = ?1 AND v.period < ?2 AND v.status = 'posted'",
-    )?;
+    let mut st = db.conn().prepare(ACCT_BEGIN_SQL)?;
     let begin_rows = st
         .query_map(rusqlite::params![account, from.ymm()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1126,13 +1147,7 @@ pub fn account_detail(
         .map(|(d, c)| Money::parse_or_zero(d) - Money::parse_or_zero(c))
         .sum::<Money>();
     // 明细
-    let mut st = db.conn().prepare(
-        "SELECT v.date, v.id, v.no, v.word, v.memo, v.status, e.summary, e.debit, e.credit
-         FROM voucher_entry e
-         JOIN voucher v ON v.id = e.voucher_id
-         WHERE e.account_code = ?1 AND v.period BETWEEN ?2 AND ?3 AND v.status = 'posted'
-         ORDER BY v.period, v.date, v.id, e.line",
-    )?;
+    let mut st = db.conn().prepare(ACCT_DETAIL_SQL)?;
     let raw = st
         .query_map(rusqlite::params![account, from.ymm(), to.ymm()], |r| {
             Ok((

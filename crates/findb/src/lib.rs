@@ -89,6 +89,10 @@ pub use balances::BalanceSnapshot;
 /// 账套文件默认扩展名
 pub const BOOK_EXT: &str = "fbk";
 
+/// 上次成功 `ANALYZE` 的时间（`YYYY-MM-DD HH:MM:SS`），用于「到点才跑」。
+/// 放在 `meta` 里跟着账套文件走，备份/恢复后不会重复跑。
+pub const META_LAST_ANALYZE: &str = "last_analyze_at";
+
 /// 数据库错误
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -527,10 +531,70 @@ impl Db {
         Ok(path)
     }
 
+    /// 整理数据库（回收空闲页 + 刷新查询计划统计）
+    ///
+    /// `VACUUM` 会重建整库，之后 `sqlite_stat1` 里的行数就过期了，
+    /// 必须紧跟一次 `ANALYZE`，否则优化器仍按整理前的基数选索引。
+    pub fn vacuum_and_analyze(&self) -> DbResult<()> {
+        self.vacuum()?;
+        self.analyze()?;
+        Ok(())
+    }
+
     /// 整理数据库文件（回收删除产生的空闲页）
     pub fn vacuum(&self) -> DbResult<()> {
         self.conn.execute_batch("VACUUM")?;
         Ok(())
+    }
+
+    /// 刷新查询计划统计（`ANALYZE`）
+    ///
+    /// SQLite 的优化器靠 `sqlite_stat1` 里的行数/分布选索引；不跑 `ANALYZE`
+    /// 这张表就永远是空的，优化器只能按「每表 1000 行、索引等值选择率 1/10」
+    /// 这类硬编码默认值拍脑袋。空表时无所谓，账套跑两年、分录上几十万行之后，
+    /// 选错索引就是看不见的性能悬崖 —— 而且**表现为「用久了就变慢」**，
+    /// 最容易被误判成硬件问题。
+    ///
+    /// 调用时机：迁移完成后（刚加完索引，统计最旧）、`vacuum()` 之后
+    /// （回收空闲页后行数分布变了）、以及定时任务里定期跑。
+    /// 中等账套耗时几十毫秒级，不必放进请求路径。
+    pub fn analyze(&self) -> DbResult<()> {
+        self.conn.execute_batch("ANALYZE")?;
+        Ok(())
+    }
+
+    /// 距上次 `ANALYZE` 是否已超过 `hours` 小时（或从未跑过）。
+    ///
+    /// 时间戳记在 `meta.last_analyze_at`（`YYYY-MM-DD HH:MM:SS`），跟着账套文件走，
+    /// 所以备份/恢复到另一台机器后不会重复跑。
+    /// 解析不了的旧值一律当作「从没跑过」——统计本来就可能是空的，宁可多跑一次。
+    pub fn analyze_is_due(&self, hours: i64) -> bool {
+        let Some(last) = self.meta_get(META_LAST_ANALYZE) else {
+            return true;
+        };
+        let Ok(t) = chrono::NaiveDateTime::parse_from_str(&last, "%Y-%m-%d %H:%M:%S") else {
+            return true;
+        };
+        let elapsed = chrono::Local::now().naive_local().signed_duration_since(t);
+        elapsed.num_hours() >= hours
+    }
+
+    /// 到点才跑 `ANALYZE`，返回是否真的跑了。
+    ///
+    /// 为什么需要「定时」而不是只在迁移后跑一次：全新账套建库时表都是空的，
+    /// `ANALYZE` 采不到样本；账套跑两年、分录几十万行之后，`sqlite_stat1` 里
+    /// 还是建库那天的基数，优化器按旧基数选索引 —— 外部表现就是
+    /// **「这软件用久了就变慢」**，而 `EXPLAIN` 一看仍然「在用索引」。
+    pub fn analyze_if_due(&self, hours: i64) -> DbResult<bool> {
+        if !self.analyze_is_due(hours) {
+            return Ok(false);
+        }
+        self.analyze()?;
+        self.meta_set(
+            META_LAST_ANALYZE,
+            &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        )?;
+        Ok(true)
     }
 
     /// 完整性检查
@@ -1495,5 +1559,89 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!((paid, settle), (None, None));
+    }
+
+    /// 「到点才跑 ANALYZE」的判定必须两头都对。
+    ///
+    /// 这个机制最容易被写成「永远不跑」或「每次都跑」，两种都不报错：
+    /// - 永远不跑 → 统计永远是建库那天的，症状是「用久了变慢」，没人会想到是这里；
+    /// - 每次都跑 → 60s 轮询里每账套每次全表扫一遍，白白吃掉 IO。
+    ///
+    /// 所以两个方向都要断言，还要钉住「跑完之后时间戳真的写下去了」。
+    #[test]
+    fn analyze_if_due_runs_once_per_window_and_stamps_the_time() {
+        let db = mem();
+        // 从没跑过 → 必须跑
+        assert!(
+            db.meta_get(META_LAST_ANALYZE).is_none(),
+            "前置条件：初始无时间戳"
+        );
+        assert!(db.analyze_is_due(24 * 7), "从没跑过必须判为到期");
+        assert!(db.analyze_if_due(24 * 7).unwrap(), "第一次必须真的跑");
+
+        // 刚跑完 → 同一窗口内不能再跑
+        let stamp = db.meta_get(META_LAST_ANALYZE).expect("必须写下时间戳");
+        assert_eq!(
+            stamp.len(),
+            19,
+            "时间戳格式应为 YYYY-MM-DD HH:MM:SS：{stamp}"
+        );
+        assert!(!db.analyze_is_due(24 * 7), "刚跑完不应再次到期");
+        assert!(!db.analyze_if_due(24 * 7).unwrap(), "窗口内不该重复跑");
+        assert_eq!(
+            db.meta_get(META_LAST_ANALYZE).as_deref(),
+            Some(stamp.as_str()),
+            "没真跑就不该刷新时间戳（否则会把真正的到期时间一直往后推）"
+        );
+
+        // 把时间戳改到窗口之前 → 必须重新到期
+        let old = (chrono::Local::now() - chrono::Duration::hours(24 * 7 + 1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        db.meta_set(META_LAST_ANALYZE, &old).unwrap();
+        assert!(db.analyze_is_due(24 * 7), "超出窗口必须重新到期");
+        assert!(db.analyze_if_due(24 * 7).unwrap());
+        assert_ne!(
+            db.meta_get(META_LAST_ANALYZE).as_deref(),
+            Some(old.as_str()),
+            "重跑后时间戳必须更新"
+        );
+
+        // 时间戳坏了（手工改过 meta / 老版本留下的格式）→ 当作从没跑过，不能崩
+        db.meta_set(META_LAST_ANALYZE, "2026/01/01 坏格式").unwrap();
+        assert!(
+            db.analyze_is_due(24 * 7),
+            "解析不了的旧值必须当作没跑过（宁可多跑一次）"
+        );
+        assert!(db.analyze_if_due(24 * 7).unwrap());
+    }
+
+    /// `init` 完成时必须已经建出 `sqlite_stat1`。
+    ///
+    /// 只断言「`analyze()` 没报错」是不够的：`ANALYZE` 是 SQLite 的静默操作，
+    /// 写错表名或不给表名都可能「成功但什么都没做」。统计表存在与否才是硬证据。
+    ///
+    /// 这条盯的是 `init` 尾部那次 `ANALYZE`。它当初特意放在 `COMMIT` 之后、
+    /// 且用 `let _ =` 吞掉失败 —— 于是「忘了跑」和「跑了但没生效」都不会让任何
+    /// 测试变红，只能靠这条断言把住。
+    #[test]
+    fn init_leaves_query_plan_statistics_behind() {
+        let db = mem();
+        let n: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            n, 1,
+            "init 收尾必须跑过 ANALYZE（否则优化器只有硬编码默认基数）"
+        );
+
+        // 显式再跑一次也不能出错；VACUUM 之后统计会过期，所以两者成对出现
+        db.analyze().unwrap();
+        db.vacuum_and_analyze().unwrap();
     }
 }

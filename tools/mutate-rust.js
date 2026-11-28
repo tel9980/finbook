@@ -2772,6 +2772,28 @@ const MUT = [
     to: "        if false {\n            continue;\n        }",
     cmd: ["test", "-p", "findb", "--lib", "preview_skips_zero_balance_accounts_and_empty_sources"],
   },
+  {
+    name: "194 科目明细期初又走回 JOIN 的 v.period（v60 复合索引白建）",
+    file: "crates/findb/src/balances.rs",
+    from: "     WHERE e.account_code = ?1 AND e.period < ?2 AND v.status = 'posted'\";",
+    to: "     WHERE e.account_code = ?1 AND v.period < ?2 AND v.status = 'posted'\";",
+    cmd: ["test", "-p", "findb", "--lib", "schema::tests::account_detail_opening_query_uses_composite_index"],
+  },
+  {
+    name: "195 ANALYZE 永不判定到期（统计永远停在建库那天，越用越慢）",
+    file: "crates/findb/src/lib.rs",
+    from: "        let Some(last) = self.meta_get(META_LAST_ANALYZE) else {\n            return true;\n        };",
+    to: "        let Some(last) = self.meta_get(META_LAST_ANALYZE) else {\n            return false;\n        };",
+    cmd: ["test", "-p", "findb", "--lib", "tests::analyze_if_due_runs_once_per_window_and_stamps_the_time"],
+  },
+  {
+    name: "196 真跑了 ANALYZE 却回报「没跑」（统计刷新了但没人能在日志里看见）",
+    file: "crates/findb/src/lib.rs",
+    from: "        )?;\n        Ok(true)\n    }\n\n    /// 完整性检查",
+    to: "        )?;\n        Ok(false)\n    }\n\n    /// 完整性检查",
+    cmd: ["test", "-p", "findb", "--lib", "tests::analyze_if_due_runs_once_per_window_and_stamps_the_time"],
+  },
+
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */

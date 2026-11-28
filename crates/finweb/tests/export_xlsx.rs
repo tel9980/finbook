@@ -446,3 +446,64 @@ async fn big_responses_are_gzipped_but_xlsx_is_not() {
     );
     let _ = body_string(resp).await;
 }
+
+/// 支持 brotli 的客户端要拿到 `br`，而不是退化成 gzip。
+///
+/// 只加 `compression-br` feature 而不验证「是否真的生效」是很容易漏的：
+/// - feature 名写错（`compression-brotli` 不存在）→ 编译期就报错，还算容易发现；
+/// - 但 `Accept-Encoding` 的**协商顺序**错了（客户端同时声明 `gzip, br` 时给了
+///   gzip）不会报错，只是白白多传 15~20% 的字节 —— 而这种差额没有任何功能测试
+///   会变红，只能专门断言。
+/// 所以这里直接对着同一个端点要两种编码，答案必须不同。
+#[tokio::test]
+async fn brotli_is_preferred_over_gzip_when_client_supports_both() {
+    let (state, _dir, _tmp) = test_state();
+    let sid = boss_in_b1(&state).await;
+
+    // ① 客户端声明 gzip, br → 必须给 br
+    let mut req = authed_get("/api/accounts", &sid);
+    req.headers_mut()
+        .insert(header::ACCEPT_ENCODING, "gzip, br".parse().unwrap());
+    let resp = handlers::router(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_ENCODING)
+            .map(|v| v.to_str().unwrap()),
+        Some("br"),
+        "同时支持 gzip 与 br 时应选 br（省 15~20% 字节）"
+    );
+    let br_len = body_string(resp).await.len();
+
+    // ② 只声明 gzip → 只能给 gzip（不能因为「我们更喜欢 br」就把不支持 br 的客户端打崩）
+    let mut req = authed_get("/api/accounts", &sid);
+    req.headers_mut()
+        .insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+    let resp = handlers::router(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_ENCODING)
+            .map(|v| v.to_str().unwrap()),
+        Some("gzip"),
+        "客户端不支持 br 时必须退回 gzip"
+    );
+    let gzip_len = body_string(resp).await.len();
+
+    // ③ 一个都不声明 → 明文（不能让没声明的客户端拿到压缩体）
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/accounts", &sid))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get(header::CONTENT_ENCODING).is_none(),
+        "客户端没声明 Accept-Encoding 时不能压"
+    );
+    let plain_len = body_string(resp).await.len();
+
+    assert!(
+        plain_len > gzip_len && gzip_len > br_len,
+        "压缩收益应逐级递增：明文 {plain_len} > gzip {gzip_len} > br {br_len}"
+    );
+}

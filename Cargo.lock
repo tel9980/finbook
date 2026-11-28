@@ -164,6 +164,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "android-activity"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -792,6 +807,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "brotli"
+version = "9.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "627b7cfb0578f0eafce087a90fcd40add1231900b69e4d4de2d456260a4f5d81"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34c6783f42c21c952ad7112b354f0ba2f10760e9decea5b1b60523d6e270faaf"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1111,6 +1147,7 @@ version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cae36683101b2899f48bd31f8db9839437356188e3b1ff23096e73dab09ba8fe"
 dependencies = [
+ "brotli",
  "compression-core",
  "flate2",
  "memchr",
@@ -1813,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "finbook"
-version = "1.8.127"
+version = "1.8.128"
 dependencies = [
  "chrono",
  "eframe",
@@ -1826,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "fincore"
-version = "1.8.127"
+version = "1.8.128"
 dependencies = [
  "argon2",
  "chrono",
@@ -1844,7 +1881,7 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 
 [[package]]
 name = "findb"
-version = "1.8.127"
+version = "1.8.128"
 dependencies = [
  "calamine",
  "chrono",
@@ -1867,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "finui"
-version = "1.8.127"
+version = "1.8.128"
 dependencies = [
  "chrono",
  "directories",
@@ -1887,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "finweb"
-version = "1.8.127"
+version = "1.8.128"
 dependencies = [
  "axum",
  "axum-extra",

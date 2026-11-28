@@ -39,7 +39,7 @@ pub(crate) use crate::state::{
     period_to_str, AppError, CurrentUser, RealmUser, WebState,
 };
 pub(crate) use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
-pub(crate) use tower_http::compression::CompressionLayer;
+pub(crate) use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 // ---- 按域拆出去的子模块（v1.8.57）----
 pub(crate) mod arap_recon;
@@ -961,14 +961,22 @@ pub fn router(state: Arc<WebState>) -> Router {
         //
         // 已经压过的类型不再压：xlsx / zip 内部就是 deflate，再 gzip 一遍
         // 体积不变、CPU 白烧，大导出还会明显变慢。
+        //
+        // 用 `CompressionLevel::Best` 而不是默认档：默认档交给各算法自己决定，
+        // 实测同样一份 47KB 的科目表 JSON，brotli 产出 5097B 反而比 gzip 的 4964B
+        // 还大 2.7%（见 tests/export_xlsx.rs 的 brotli 用例）；Best 档下 brotli
+        // 2175B / gzip 2664B，才真正省下 18%。静态资源带 `?v=` 长缓存，只压一次，
+        // 这点 CPU 完全值得；/api 的 JSON 有 1KB 门槛，小响应本来就不压。
         .layer(
-            CompressionLayer::new().compress_when(
-                SizeAbove::new(1024)
-                    .and(NotForContentType::new("application/zip"))
-                    .and(NotForContentType::new(
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    )),
-            ),
+            CompressionLayer::new()
+                .quality(CompressionLevel::Best)
+                .compress_when(
+                    SizeAbove::new(1024)
+                        .and(NotForContentType::new("application/zip"))
+                        .and(NotForContentType::new(
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        )),
+                ),
         )
         .with_state(state)
 }

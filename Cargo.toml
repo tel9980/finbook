@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/fincore", "crates/findb", "crates/finui", "crates/finbook", "crates/finweb"]
 
 [workspace.package]
-version = "1.8.127"
+version = "1.8.128"
 edition = "2021"
 license = "MIT"
 authors = ["FinBook"]
@@ -25,7 +25,10 @@ axum = { version = "0.7", features = ["multipart"] }
 axum-extra = { version = "0.9", features = ["cookie"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.4"
-tower-http = { version = "0.5", features = ["fs", "trace", "catch-panic", "compression-gzip"] }
+# compression-br：brotli。对 JS/CSS/JSON 这类文本比 gzip 再省 15~20%，
+# 且 tower-http 按 Accept-Encoding 协商，客户端不支持时自动退回 gzip，零兼容风险。
+# 静态资源带 `?v=` + immutable 长缓存，每个文件只需压一次，CPU 代价可忽略。
+tower-http = { version = "0.5", features = ["fs", "trace", "catch-panic", "compression-gzip", "compression-br", "timeout"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.8"
 # 发票识别（findb::invoice_import）

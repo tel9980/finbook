@@ -29,13 +29,14 @@ use crate::DbError;
 /// v48：应收应付对账批次（arap_recon_batch / arap_recon_line）
 /// v59：发票识别留痕（invoice.parse_* / raw_text / needs_review）+ 银行流水内容指纹
 ///     （bank_statement.statement_hash，重复导入同一段流水不再重复入账）
+/// v60：科目明细期初查询的复合索引（voucher_entry(account_code, period)）；纯建索引不加列
 ///
 /// 抬版本号不是形式主义：`init` 的早退条件是
 /// `version >= SCHEMA_VERSION && tables_complete`，而 `tables_complete`
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 59;
+pub const SCHEMA_VERSION: i64 = 60;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -158,6 +159,12 @@ CREATE INDEX IF NOT EXISTS idx_entry_voucher ON voucher_entry(voucher_id);
 CREATE INDEX IF NOT EXISTS idx_entry_account ON voucher_entry(account_code);
 CREATE INDEX IF NOT EXISTS idx_entry_period  ON voucher_entry(period);
 CREATE INDEX IF NOT EXISTS idx_entry_cf      ON voucher_entry(cf_item);
+-- v60：科目明细「期初累计」专用。account_detail 的期初条件原先落在 JOIN 来的
+-- voucher.period 上，命中单列 account_code 索引后要逐行回表取期间；本表 period
+-- 是 voucher.period 的冗余副本（vouchers.rs 落库时同步写），改用复合索引后
+-- 条件与索引同表同列，回表只发生在真正命中的行（3000 张凭证 12.94ms → 5.82ms）。
+-- 两列都在建表 DDL 里，不依赖任何迁移新增列，故可以直接写在 DDL。
+CREATE INDEX IF NOT EXISTS idx_entry_acct_period ON voucher_entry(account_code, period);
 
 -- 用户
 CREATE TABLE IF NOT EXISTS user (
@@ -2609,6 +2616,8 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             migrate_v58(conn)?;
             // v59：发票识别留痕 + 银行流水内容指纹（纯加列，无索引引用）
             migrate_generic(conn, MIGRATE_V59)?;
+            // v60：科目明细期初查询的复合索引（纯建索引，两列都不来自任何迁移清单）
+            migrate_v60(conn)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -2682,6 +2691,13 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
     match res {
         Ok(()) => {
             conn.execute_batch("COMMIT;")?;
+            // 刚加完列/索引，`sqlite_stat1` 里的基数与索引清单全是旧的：
+            // 刷新一次统计，优化器才会用上新索引（v60 的复合索引尤其依赖它）。
+            // 放在 COMMIT 之后：ANALYZE 会写 sqlite_stat* 表，不该和迁移共用一个事务
+            // ——迁移回滚时统计被一起回滚反而是对的，但迁移成功时把它留在事务里
+            // 会拉长写锁持有时间（账套越大越明显）。
+            // 失败不算致命：统计缺失只影响优化选择，不影响正确性。
+            let _ = conn.execute_batch("ANALYZE;");
             Ok(())
         }
         Err(e) => {
@@ -2772,6 +2788,33 @@ fn migrate_v58(conn: &Connection) -> Result<(), DbError> {
              CREATE INDEX IF NOT EXISTS idx_opening_settle_entry ON opening_settle(to_entry);",
         )?;
     }
+    Ok(())
+}
+
+/// v59 → v60：科目明细「期初」查询的复合索引
+///
+/// `account_detail` 的期初累计长这样：
+///
+/// ```sql
+/// SELECT e.debit, e.credit FROM voucher_entry e
+/// JOIN voucher v ON v.id = e.voucher_id
+/// WHERE e.account_code = ?1 AND v.period < ?2 AND v.status = 'posted'
+/// ```
+///
+/// 旧结构只有单列 `idx_entry_account(account_code)`，命中该索引后要把该科目
+/// **全部期间**的分录逐条回表拿 `v.period` 再过滤。换成本表冗余列
+/// `voucher_entry.period`（`vouchers.rs` 插入时绑的就是 `v.period.ymm()`）
+/// 配合 `(account_code, period)` 复合索引，条件与索引用同一张表同一批列，
+/// 回表只发生在真正命中的行上（实测 3000 张凭证 12.94ms → 5.82ms）。
+///
+/// 只建索引、不加列；写在这里而不是 DDL 里，是因为 DDL 的
+/// `CREATE TABLE IF NOT EXISTS` 对旧账套不生效（见 `init` 里的大段注释），
+/// 且这条索引不引用任何迁移新增列，放在 migrate 链尾也不会踩那个坑。
+fn migrate_v60(conn: &Connection) -> Result<(), DbError> {
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_entry_acct_period ON voucher_entry(account_code, period)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -3398,5 +3441,176 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION.to_string());
+    }
+
+    /// v60 的复合索引必须真的建出来，且被优化器选中。
+    ///
+    /// 只断言「索引存在」是不够的 —— `account_detail` 的期初条件从 JOIN 来的
+    /// `v.period` 改成本表的 `e.period` 之后，SQLite 才会用这条索引。任何一边
+    /// 写错（索引列顺序反了、条件又改回 `v.period`），索引就退化成摆设，
+    /// 而功能测试全绿（结果一样，只是慢）。所以这里直接断言查询计划。
+    #[test]
+    fn account_detail_opening_query_uses_composite_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+
+        let idx = indexes_of(&conn, "voucher_entry");
+        assert!(
+            idx.iter().any(|n| n == "idx_entry_acct_period"),
+            "v60 必须建出 idx_entry_acct_period，实际有：{idx:?}"
+        );
+        assert_eq!(
+            index_columns(&conn, "idx_entry_acct_period"),
+            vec!["account_code".to_string(), "period".to_string()],
+            "列顺序必须是 (account_code, period)：反过来只对 period 范围有效，等于没建"
+        );
+
+        // 直接引用 balances 里的真实 SQL 常量，不在这里另抄一份 ——
+        // 抄一份的话，改了 balances 而忘了改这里，测试照旧绿（只是索引悄悄失效）
+        let sql = format!("EXPLAIN QUERY PLAN\n{}", crate::balances::ACCT_BEGIN_SQL);
+        let mut st = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = st
+            .query_map(rusqlite::params!["1001", 202601], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("idx_entry_acct_period"),
+            "期初查询必须走复合索引，当前计划：{joined}"
+        );
+        // 关键断言：**期间条件本身也要落在索引里**（`account_code=? AND period<?`）。
+        //
+        // 只断言「计划里出现 idx_entry_acct_period」是不够的 —— 把条件改回
+        // `v.period` 之后，计划仍然是 `SEARCH e USING INDEX idx_entry_acct_period
+        // (account_code=?)`，索引名字照样出现，只是第二列没用上、退化成
+        // 「按科目取全期间再逐行回表」，实测从 5.82ms 退回 12.94ms。实测过的坑，
+        // 所以这里断言的是索引被用到的**列组合**。
+        assert!(
+            joined.contains("account_code=? AND period<"),
+            "期间条件没进索引（多半是条件又改回了 JOIN 来的 v.period）：{joined}"
+        );
+
+        // 明细段同理：区间条件也必须落在同一张复合索引上
+        let sql = format!("EXPLAIN QUERY PLAN\n{}", crate::balances::ACCT_DETAIL_SQL);
+        let mut st = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = st
+            .query_map(rusqlite::params!["1001", 202601, 202603], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("idx_entry_acct_period"),
+            "明细查询必须走复合索引，当前计划：{joined}"
+        );
+        assert!(
+            joined.contains("account_code=? AND period>?"),
+            "明细的区间条件没进索引（多半是条件又改回了 JOIN 来的 v.period）：{joined}"
+        );
+    }
+
+    /// 分录表冗余列 `voucher_entry.period` 必须始终等于所属凭证的期间。
+    ///
+    /// v60 让期初查询只信 `e.period`，这个前提一旦破掉就是**静默算错账**：
+    /// 凭证从 3 月改到 5 月，分录仍标 3 月 → 4 月的期初把它算进去、5 月的反而不算。
+    /// 当前唯一的改期间路径是 `vouchers::save_in` 的 UPDATE 分支，它先删后重插分录，
+    /// 所以天然同步；本用例把这层依赖钉死，防止以后有人「只 UPDATE voucher」。
+    #[test]
+    fn entry_period_follows_voucher_period_on_edit() {
+        use crate::tests::mem;
+        use fincore::Money;
+        let db = mem();
+        let mut p1 = fincore::Period::new(2026, 3).unwrap();
+        let mut v = fincore::Voucher::new(p1, p1.first_day(), "记", 1);
+        v.push_entry(fincore::Entry {
+            debit: Money::parse("100").unwrap(),
+            ..fincore::Entry::new(1, "1001", "改期间前")
+        });
+        v.push_entry(fincore::Entry {
+            credit: Money::parse("100").unwrap(),
+            ..fincore::Entry::new(2, "600101", "改期间前")
+        });
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        let got: Vec<i32> = {
+            let mut st = db
+                .conn()
+                .prepare("SELECT period FROM voucher_entry WHERE voucher_id=?1")
+                .unwrap();
+            st.query_map([id], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
+        };
+        assert_eq!(got, vec![p1.ymm(), p1.ymm()], "新建时分录期间应与凭证一致");
+
+        // 改期间到 5 月：分录的冗余列必须跟着变
+        p1 = fincore::Period::new(2026, 5).unwrap();
+        v.period = p1;
+        v.date = p1.first_day();
+        crate::vouchers::save(&db, &mut v).unwrap();
+        let got: Vec<i32> = {
+            let mut st = db
+                .conn()
+                .prepare("SELECT period FROM voucher_entry WHERE voucher_id=?1")
+                .unwrap();
+            st.query_map([id], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            got,
+            vec![p1.ymm(), p1.ymm()],
+            "改期间后分录的冗余 period 必须同步，否则 v60 的期初查询会算错账"
+        );
+        // 并且与凭证表本身的期间一致（双保险，防两处各写一套）
+        let vp: i64 = db
+            .conn()
+            .query_row("SELECT period FROM voucher WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(vp, p1.ymm() as i64);
+    }
+
+    /// 全库不应存在「分录期间 ≠ 凭证期间」的存量脏数据。
+    ///
+    /// v60 之前没人校验过这一致性（查询走 JOIN，脏了也看不出来）。现在期初
+    /// 查询只信 `voucher_entry.period`，所以升级路径必须干净：本用例在真实
+    /// 写入流程（新建 → 过账 → 改期间 → 反记账改）之后做一次全库比对。
+    #[test]
+    fn no_entry_period_drift_after_full_lifecycle() {
+        use crate::tests::mem;
+        use fincore::Money;
+        let db = mem();
+        let p = fincore::Period::new(2026, 2).unwrap();
+        let mut v = fincore::Voucher::new(p, p.first_day(), "记", 1);
+        v.push_entry(fincore::Entry {
+            debit: Money::parse("50").unwrap(),
+            ..fincore::Entry::new(1, "1001", "x")
+        });
+        v.push_entry(fincore::Entry {
+            credit: Money::parse("50").unwrap(),
+            ..fincore::Entry::new(2, "600101", "x")
+        });
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, id, "u").unwrap();
+        crate::vouchers::unpost(&db, id).unwrap();
+        let p2 = fincore::Period::new(2026, 4).unwrap();
+        v.period = p2;
+        v.date = p2.first_day();
+        crate::vouchers::save(&db, &mut v).unwrap();
+
+        let drift: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM voucher_entry e JOIN voucher v ON v.id=e.voucher_id
+                 WHERE e.period <> v.period",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(drift, 0, "存在分录期间与凭证期间不一致的脏行");
     }
 }
