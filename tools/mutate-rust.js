@@ -115,8 +115,13 @@ const MUT = [
   {
     name: "㉟ 账龄不查科目范围（范围外也给出数字）",
     file: "crates/finweb/src/handlers/settle.rs",
-    from: "    if !user.user.can_see_account(account.trim()) {",
-    to: "    if false {",
+    // 锚点必须带到下一行：账龄 / 账龄导出 / 未核销三个入口的闸门逐字相同，
+    // 只给 `if !user.user.can_see_account(account.trim())` 会命中「账龄」那条，
+    // 而这里要打的是同一个测试里另一个 URI（`/api/settle/open`）。
+    // 带上 `settle::aging(...)` 那行才唯一指向账龄入口 —— 两个 URI 都得被拦，
+    // 漏掉任何一个都会让「范围外也给出数字」重新出现。
+    from: "    if !user.user.can_see_account(account.trim()) {\n        return Err(AppError::forbidden(\"无权查看该科目\"));\n    }\n    let lines = findb::settle::aging(db, account.trim(),",
+    to: "    if false {\n        return Err(AppError::forbidden(\"无权查看该科目\"));\n    }\n    let lines = findb::settle::aging(db, account.trim(),",
     cmd: SCOPE("settle_endpoints_refuse_out_of_scope_accounts"),
   },
   {
@@ -459,9 +464,21 @@ const MUT = [
     // 但下拉框里没有，用户会以为保存失败反复点。
     name: "⑱ 科目表缓存不校验写入计数",
     file: "crates/findb/src/lib.rs",
-    from: "            Some((g, ch)) if *g == gen => Some(ch.clone()),",
-    to: "            Some((_g, ch)) => Some(ch.clone()),",
+    // 锚点必须带上前一行：`chart_cache_get` 里两条分支（共用池 / 本连接）的
+    // match 长得一模一样，只给 `Some((g, ch)) if *g == gen` 会命中第一条
+    // （共用池），而这条测试走的是没挂池子的普通账套 → 变异成了空操作。
+    from: "        let c = self.chart_cache.lock().unwrap_or_else(|e| e.into_inner());\n        match c.as_ref() {\n            Some((g, ch)) if *g == gen => Some(ch.clone()),",
+    to: "        let c = self.chart_cache.lock().unwrap_or_else(|e| e.into_inner());\n        match c.as_ref() {\n            Some((_g, ch)) => Some(ch.clone()),",
     cmd: FADV("chart_cache_sees_new_account"),
+  },
+  {
+    // 共用池那条分支：网页端两个请求共用一个池子，池子的代际号变了还继续给旧科目表，
+    // 就会「新加的科目在网页上不出现，桌面端却有」——只在一端复现的最难查的那类。
+    name: "205 共用池的科目表缓存不校验代际号",
+    file: "crates/findb/src/lib.rs",
+    from: "            let c = sh.chart.lock().unwrap_or_else(|e| e.into_inner());\n            return match c.as_ref() {\n                Some((g, ch)) if *g == gen => Some(ch.clone()),",
+    to: "            let c = sh.chart.lock().unwrap_or_else(|e| e.into_inner());\n            return match c.as_ref() {\n                Some((_g, ch)) => Some(ch.clone()),",
+    cmd: FLIB("shared_cache_chart_also_follows_foreign_writes"),
   },
   {
     // 首页成本构成退回「只算 6401/6402」→ 首页净利润减掉了房租水电，
@@ -571,8 +588,10 @@ const MUT = [
     // 建账/导入不过校验 → 建出一个「三天后才发现设置填错」的账套
     name: "㉓ 建账不校验账套参数",
     file: "crates/findb/src/lib.rs",
-    from: '        let problems = Self::validate_options_for_new_book(opts);\n        if !problems.is_empty() {',
-    to: '        let problems = Self::validate_options_for_new_book(opts);\n        if false {',
+    // 锚点带上上一行的注释：`create_with` 与 `in_memory_with` 里这段校验逐字相同，
+    // 不带上下文时 replace 只改第一处（`create_with`），而测试建的是内存账套。
+    from: '        // 先校参数再建文件：宁可建不出来，也不要建出一个「要用三天才发现设置填错」的账套\n        let problems = Self::validate_options_for_new_book(opts);\n        if !problems.is_empty() {',
+    to: '        // 先校参数再建文件：宁可建不出来，也不要建出一个「要用三天才发现设置填错」的账套\n        let problems = Self::validate_options_for_new_book(opts);\n        if false {',
     cmd: FLIB("create_rejects_invalid_options"),
   },
   {
@@ -2857,6 +2876,15 @@ const MUT = [
     from: "                    let out =\n                        direction_is_out(&cell(m.direction)).unwrap_or_else(|| v.is_negative());",
     to: "                    let out = v.is_negative();",
     cmd: ["test", "-p", "findb", "--lib", "bank::tests::import_uses_direction_column_when_only_one_amount_column"],
+  },
+  {
+    // 内存账套（所有测试的建账路径）跳过参数校验：夹具参数写错时不再当场报，
+    // 而要等到某个用例在别处莫名其妙地失败。与 ㉓ 是同一道闸门的两条分支。
+    name: "206 内存账套不校验建账参数（夹具写错时静默通过）",
+    file: "crates/findb/src/lib.rs",
+    from: '        // 与 create_with 同一条规矩：内存账套也是账套，夹具里的参数写错要当场报\n        let problems = Self::validate_options_for_new_book(opts);\n        if !problems.is_empty() {',
+    to: '        // 与 create_with 同一条规矩：内存账套也是账套，夹具里的参数写错要当场报\n        let problems = Self::validate_options_for_new_book(opts);\n        if false {',
+    cmd: FLIB("in_memory_rejects_invalid_options"),
   },
 ];
 

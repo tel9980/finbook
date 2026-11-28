@@ -1591,6 +1591,39 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(shm);
     }
 
+    /// 内存账套（测试夹具）也要过同一套参数校验。
+    ///
+    /// `create_with` 那条有 `create_rejects_invalid_options` 守着，但
+    /// `in_memory_with` 里那段校验是逐字复制过来的 —— 复制过来的校验最容易
+    /// 在后来的重构里被单独改掉一处，而它的用途恰恰是最广的：**所有测试**都
+    /// 用内存账套建账，夹具参数写错时当场报错才好排查；放进内容库时静默
+    /// 生成一个参数有问题的账套，会发现得比建账那条路更晚。
+    #[test]
+    fn in_memory_rejects_invalid_options() {
+        let mut o = BookOptions::default();
+        o.biz_accounts.ar = "1122".to_string(); // 非末级
+        let err = match Db::in_memory(&o) {
+            Ok(_) => panic!("非末级应收科目的内存账套也应当拒绝"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("1122"), "要指出是哪个科目：{err}");
+        assert!(err.contains("末级"), "要讲清错在哪：{err}");
+        // 必须由**建账前的**那道校验挡住，而不是建到一半由 `seed_builtin`
+        // 结尾的 `set_options` 顺手报出来。两者报的都是同一批问题，但后者
+        // 意味着「内置科目已经灌进库、事务却要回滚」，文案也少了这层前缀。
+        // 不加这条断言的话，把前置校验整段删掉测试照样绿 —— v1.8.129 的
+        // 变异 206 就是这么被「放过」的。
+        assert!(
+            err.contains("账套参数不合法："),
+            "应当由建账前的前置校验报错，而不是建到一半由 set_options 兜出来：{err}"
+        );
+
+        // 改对之后必须能建出来，别把正常用例一起拦死
+        o.biz_accounts.ar = "112201".to_string();
+        let db = Db::in_memory(&o).expect("合法参数的内存账套应当建得出来");
+        assert_eq!(db.options().biz_accounts.ar, "112201");
+    }
+
     /// 汇率与数量/单价必须满精度落库。Money 的 Display 会截到 2 位，
     /// 所以这些字段只能走 exact_param。
     #[test]
@@ -2186,18 +2219,18 @@ pub(crate) mod tests {
         let a = Db::open_no_migrate(&path)
             .unwrap()
             .with_shared(pool.clone());
-        let n1 = crate::accounts::list(&a).unwrap().len();
+        // 必须走 `chart`（内部走 `chart_cache_get`）而不是 `list`
+        // —— `list` 是裸 SQL，压根不碰缓存，用它做断言等于什么都没测。
+        assert!(crate::accounts::chart(&a).unwrap().get("1491").is_none());
 
         // 另一条连接新增一个科目
-        let mut a = fincore::Account::from_code("1491", "缓存测试专用").unwrap();
-        a.name = "缓存测试专用".to_string();
-        crate::accounts::insert(&writer, &a).unwrap();
+        let mut acct = fincore::Account::from_code("1491", "缓存测试专用").unwrap();
+        acct.name = "缓存测试专用".to_string();
+        crate::accounts::insert(&writer, &acct).unwrap();
 
         let b = Db::open_no_migrate(&path).unwrap().with_shared(pool);
-        let n2 = crate::accounts::list(&b).unwrap().len();
-        assert_eq!(
-            n2,
-            n1 + 1,
+        assert!(
+            crate::accounts::chart(&b).unwrap().get("1491").is_some(),
             "科目表缓存也必须跟着别人的写入失效，否则新科目在网页上不出现"
         );
     }

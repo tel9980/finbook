@@ -384,7 +384,7 @@ const appSrcOf = (name) =>
 // 下限 = 当前实际条数，所以「删掉几条」和「清单被清空」都会被立刻发现。
 // （之前写的是 10/7，而实际已到 16/17 —— 下限形同虚设，删掉 6 条都不会有人知道。）
 const MIN_CHECK_MUTATIONS = 22;
-const MIN_RUST_MUTATIONS = 339;
+const MIN_RUST_MUTATIONS = 341;
 if (jsList.cases.length < MIN_CHECK_MUTATIONS) {
   console.log(
     `FAIL mutate-check 只剩 ${jsList.cases.length} 条变异（下限 ${MIN_CHECK_MUTATIONS}）—— ` +
@@ -455,8 +455,13 @@ const testSrc = walkRs("crates")
   .join("\n");
 // 锚点出现多次时，replace 只改第一处 —— 若第一处不是「被测的那段代码」，
 // 变异就成了空操作：脚本照样跑测试、测试照样过，于是判成「放过了」。
-// 62 号（折算不抹平）就这么白跑过一轮 CI（from 那一行同时出现在 quote_with_units 里）。
-// 这里只提示、不判失败（历史上有两条确实需要多处匹配）。
+// 62 号（折算不抹平）就这么白跑过一轮 CI（from 那一行同时出现在 quote_with_units 里）；
+// ⑱ 又踩了一次（`chart_cache_get` 的共用池/本连接两条 match 逐字相同，
+// 改坏了池子那条，测试走的却是本连接那条 → 测试全绿、变异「被放过」）。
+//
+// 以前这里只提示不判失败（"历史上有两条确实需要多处匹配"）。但把锚点补上
+// 上一行上下文就能唯一 —— 341 条全部做到了，所以改成硬失败：让这类空操作
+// 在**改代码时**就报出来，而不是等 CI 里那条变异莫名「放过」了再去猜。
 const dupAnchors = [];
 for (const m of rustList.cases) {
   const src = fs.readFileSync(m.file, "utf8");
@@ -464,8 +469,12 @@ for (const m of rustList.cases) {
   if (n > 1) dupAnchors.push(`${n}× ${m.name}`);
 }
 if (dupAnchors.length) {
-  console.log(`提示：${dupAnchors.length} 条变异锚点出现多次（replace 只改第一处，可能变成空操作）：`);
+  console.log(
+    `FAIL ${dupAnchors.length} 条变异锚点在源码里出现多次（replace 只改第一处，多半是空操作）：`
+  );
   for (const d of dupAnchors) console.log(`      ${d}`);
+  console.log("      修法：把 from 往上多带一行（注释/上一行代码），让它在本文件里唯一");
+  bad++;
 }
 
 for (const m of rustList.cases) {
