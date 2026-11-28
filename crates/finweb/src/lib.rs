@@ -6,6 +6,7 @@
 
 pub mod dto;
 pub mod handlers;
+pub mod logging;
 pub mod openapi;
 pub mod pdf;
 pub mod realm;

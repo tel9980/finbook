@@ -25,6 +25,7 @@
 |---|---|---|
 | `FINBOOK_REALM` | `./data/realm.db` | 平台身份库路径（平台账号 + 账套目录），**务必放在持久化磁盘/数据卷** |
 | `FINBOOK_BOOKS_DIR` | `./data/books` | 用户自建账套存放目录 |
+| `FINBOOK_LOG_DIR` | `./data/logs` | 运行日志目录（`finweb.<本地日期>.log`，保留 35 天）。Docker 镜像里已设为 `/data/logs`，落在数据卷上；不设或指向不可写路径时会退回只写 stderr |
 | `FINBOOK_LISTEN` | `127.0.0.1:8080` | 监听地址（生产建议 `127.0.0.1:8080` + 反向代理） |
 | `FINWEB_STATIC_DIR` | 可执行文件同级 `static/` | 前端静态资源目录 |
 | `FINBOOK_ADMIN_USER` | `admin` | 首次启动引导的平台管理员账号 |
@@ -69,8 +70,9 @@ docker run -d --name finbook -p 127.0.0.1:8080:8080 \
   finbook:latest
 ```
 
-- **数据卷**：`realm.db` 与 `books/` 都在卷 `finbook_data` 下的 `/data`（镜像内已设
-  `FINBOOK_REALM=/data/realm.db`、`FINBOOK_BOOKS_DIR=/data/books`），容器销毁重建**不丢数据**
+- **数据卷**：`realm.db`、`books/` 与运行日志 `logs/` 都在卷 `finbook_data` 下的 `/data`
+  （镜像内已设 `FINBOOK_REALM=/data/realm.db`、`FINBOOK_BOOKS_DIR=/data/books`、
+  `FINBOOK_LOG_DIR=/data/logs`），容器销毁重建**不丢数据、也不丢日志**
 - 镜像内置 `HEALTHCHECK`（探测 8080 端口）
 - 预置平台管理员（可选）：
   ```bash

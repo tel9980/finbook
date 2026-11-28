@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/fincore", "crates/findb", "crates/finui", "crates/finbook", "crates/finweb"]
 
 [workspace.package]
-version = "1.8.129"
+version = "1.8.130"
 edition = "2021"
 license = "MIT"
 authors = ["FinBook"]
@@ -30,6 +30,9 @@ tower = "0.4"
 # 静态资源带 `?v=` + immutable 长缓存，每个文件只需压一次，CPU 代价可忽略。
 tower-http = { version = "0.5", features = ["fs", "trace", "catch-panic", "compression-gzip", "compression-br", "timeout"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 日志写文件并按天轮转。只写 stderr 时，容器重启 / 终端滚屏就把现场冲掉了 ——
+# 而「用户说昨天下午开始不对劲」这类问题，恰恰只能靠昨天的日志回答。
+tracing-appender = "0.2"
 rand = "0.8"
 # 发票识别（findb::invoice_import）
 #

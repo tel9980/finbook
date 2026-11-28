@@ -4,29 +4,43 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>FinBook 财务管理系统（Web）</title>
+  <!-- 与 style.css 的 --primary 同色：安卓地址栏/任务切换器跟着变，别各写各的 -->
+  <meta name="theme-color" content="#1e40af" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="FinBook" />
+  <link rel="manifest" href="/manifest.webmanifest?v={{V}}" />
+  <link rel="apple-touch-icon" href="/icon-180.png?v={{V}}" />
+  <link rel="icon" href="/icon-192.png?v={{V}}" />
+  <!-- 资源版本号也暴露给 JS：Service Worker 的注册地址要带同一个版本号，
+       否则清缓存/升级时判断不了"手上这份是不是旧的"。serve_index 会把整份
+       HTML 里的 {{V}} 全替换掉，所以这里和下面的 script 用的是同一个值。 -->
+  <meta name="asset-ver" content="{{V}}" />
   <link rel="stylesheet" href="/style.css?v={{V}}" />
 </head>
 <body>
   <div id="app"><!-- 由 app*.js 渲染（拆分见文件头注释） --></div>
   <div id="toast" class="toast-wrap" aria-live="polite" role="status"></div>
   <div id="modal-root"></div>
-  <script src="/util.js?v={{V}}"></script>
-  <script src="/icons.js?v={{V}}"></script>
-  <script src="/app.js?v={{V}}"></script>
-  <script src="/app-auth.js?v={{V}}"></script>
-  <script src="/app-shell.js?v={{V}}"></script>
-  <script src="/app-dashboard.js?v={{V}}"></script>
-  <script src="/app-vouchers.js?v={{V}}"></script>
-  <script src="/app-invoice-tax.js?v={{V}}"></script>
-  <script src="/app-imports-ledger.js?v={{V}}"></script>
-  <script src="/app-reports.js?v={{V}}"></script>
-  <script src="/app-admin.js?v={{V}}"></script>
-  <script src="/app-analysis.js?v={{V}}"></script>
-  <script src="/app-ops.js?v={{V}}"></script>
-  <script src="/app-inventory.js?v={{V}}"></script>
-  <script src="/app-docs.js?v={{V}}"></script>
-  <script src="/app-funds.js?v={{V}}"></script>
-  <script src="/app-master.js?v={{V}}"></script>
-  <script src="/app-hr.js?v={{V}}"></script>
+  <!-- defer：18 个脚本并行下载、仍按顺序执行。顶层的立即执行代码只有事件注册
+       （见各文件头），不依赖 DOM 已解析；`const VIEWS` 在最后一份 app-hr.js 里，
+       靠 defer 保序仍然最先看到前面全部函数声明。串行等待会把首屏拖成 18 个往返。 -->
+  <script defer src="/util.js?v={{V}}"></script>
+  <script defer src="/icons.js?v={{V}}"></script>
+  <script defer src="/app.js?v={{V}}"></script>
+  <script defer src="/app-auth.js?v={{V}}"></script>
+  <script defer src="/app-shell.js?v={{V}}"></script>
+  <script defer src="/app-dashboard.js?v={{V}}"></script>
+  <script defer src="/app-vouchers.js?v={{V}}"></script>
+  <script defer src="/app-invoice-tax.js?v={{V}}"></script>
+  <script defer src="/app-imports-ledger.js?v={{V}}"></script>
+  <script defer src="/app-reports.js?v={{V}}"></script>
+  <script defer src="/app-admin.js?v={{V}}"></script>
+  <script defer src="/app-analysis.js?v={{V}}"></script>
+  <script defer src="/app-ops.js?v={{V}}"></script>
+  <script defer src="/app-inventory.js?v={{V}}"></script>
+  <script defer src="/app-docs.js?v={{V}}"></script>
+  <script defer src="/app-funds.js?v={{V}}"></script>
+  <script defer src="/app-master.js?v={{V}}"></script>
+  <script defer src="/app-hr.js?v={{V}}"></script>
 </body>
 </html>

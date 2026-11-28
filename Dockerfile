@@ -59,10 +59,15 @@ WORKDIR /app
 COPY --from=builder /build/target/release/finweb /usr/local/bin/finweb
 # 静态资源（SPA）
 COPY --chown=finbook:finbook crates/finweb/static ./static
-# 平台身份库 + 账套目录统一挂到 /data 数据卷（重建容器不丢数据）
+# 平台身份库 + 账套目录 + 运行日志统一挂到 /data 数据卷（重建容器不丢数据）
+#
+# `FINBOOK_LOG_DIR` 显式指到 /data/logs：不设的话默认是相对路径 `./data/logs`，
+# 而进程的工作目录是 /app —— 日志会落在容器可写层里，`docker compose up --force-recreate`
+# 一次就没了。日志的作用恰恰是回答「昨天那次失败为什么失败」，不能活在一次容器生命周期里。
 VOLUME ["/data"]
 ENV FINBOOK_REALM=/data/realm.db \
     FINBOOK_BOOKS_DIR=/data/books \
+    FINBOOK_LOG_DIR=/data/logs \
     FINBOOK_LISTEN=0.0.0.0:8080 \
     FINWEB_STATIC_DIR=/app/static \
     FINWEB_SECURE_COOKIE=true \

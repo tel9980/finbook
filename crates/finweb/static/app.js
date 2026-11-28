@@ -966,3 +966,24 @@ function deviceName() { return (navigator.platform || "Web") + " · " + navigato
 
 // ---------- 权限 ----------
 function can(p) { return session.user && session.user.perms.indexOf(p) >= 0; }
+
+// ---------- Service Worker（PWA）----------
+// 只做一件事：让静态资源在装过之后命中本地缓存，刷新不用再等 18 个请求往返。
+//
+// 注册地址带 `?v=<资源版本号>`：**版本号一变，注册地址就变**，浏览器因此会把
+// sw.js 当成新脚本重新拉取 —— 否则浏览器的 SW 更新检查最多 24 小时一次，
+// 升级后用户手里可能还跑着上一版的缓存策略。版本号取自 index.html 里
+// `<meta name="asset-ver">`（serve_index 替换 {{V}} 的那个值）。
+//
+// 失败一律静默：Service Worker 是锦上添花，`file://` 打开、隐私模式、
+// 老旧浏览器都可能不支持，任何情况下都不该影响正常使用。
+function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  if (location.protocol !== "http:" && location.protocol !== "https:") return;
+  const meta = document.querySelector('meta[name="asset-ver"]');
+  const ver = (meta && meta.getAttribute("content")) || "dev";
+  navigator.serviceWorker.register(`/sw.js?v=${encodeURIComponent(ver)}`).catch(() => {
+    /* 注册失败照旧走网络，用户无感 */
+  });
+}
+registerServiceWorker();

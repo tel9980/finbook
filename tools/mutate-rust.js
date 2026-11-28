@@ -32,6 +32,10 @@ const CFRINT = (name) =>
   ["test", "-p", "finweb", "--test", "cashflow_print_compare", "--", name];
 const FCFW = (name) => ["test", "-p", "findb", "--lib", `reports::compare_window_tests::${name}`];
 const STATIC = (name) => ["test", "-p", "finweb", "--test", "static_cache", "--", name];
+// v1.8.130 运行日志轮转（finweb/src/logging.rs 的 `mod tests`）
+const FWEB = (name) => ["test", "-p", "finweb", "--lib", name];
+// finweb 二进制里的用例（资源版本清单在 main.rs，因为它要用 static_dir()）
+const FBIN = (name) => ["test", "-p", "finweb", "--bin", "finweb", "--", name];
 const MC = (name) => ["test", "-p", "finweb", "--test", "month_close_wizard", "--", name];
 const ROUND = (name) => ["test", "-p", "finweb", "--test", "roundtrip", "--", name];
 // imports.rs 的测试都在 `mod tests` 里，全路径是 `imports::tests::<name>`
@@ -2885,6 +2889,50 @@ const MUT = [
     from: '        // 与 create_with 同一条规矩：内存账套也是账套，夹具里的参数写错要当场报\n        let problems = Self::validate_options_for_new_book(opts);\n        if !problems.is_empty() {',
     to: '        // 与 create_with 同一条规矩：内存账套也是账套，夹具里的参数写错要当场报\n        let problems = Self::validate_options_for_new_book(opts);\n        if false {',
     cmd: FLIB("in_memory_rejects_invalid_options"),
+  },
+  {
+    // 跨天不换文件：日志会一路追加到同一个 `finweb.<建库那天>.log`，
+    // 一个账套跑两年后就是几 GB 的单文件，`prune` 也永远只看到一个文件。
+    name: "207 日志跨天不换文件（所有日子写进同一个文件）",
+    file: "crates/finweb/src/logging.rs",
+    from: '        if self.file.is_some() && self.date == today {\n            return Ok(());\n        }',
+    to: '        if self.file.is_some() {\n            return Ok(());\n        }',
+    cmd: FWEB("logging::tests::rotation_switches_file_when_the_local_date_changes"),
+  },
+  {
+    // prune 不干活：日志目录只增不减，35 天上限形同虚设。
+    name: "208 日志裁剪什么都不删（目录只增不减）",
+    file: "crates/finweb/src/logging.rs",
+    from: '    mine.sort();\n    let excess = mine.len().saturating_sub(keep);',
+    to: '    mine.sort();\n    let excess = 0;',
+    cmd: FWEB("logging::tests::prune_keeps_only_the_newest_and_never_touches_others"),
+  },
+  {
+    // prune 不看文件名前缀：会把备份文件、别人的日志一起删。
+    name: "209 日志裁剪按后缀乱删（会删掉不属于它的文件）",
+    file: "crates/finweb/src/logging.rs",
+    from: '        if !(name.starts_with(LOG_PREFIX) && name.ends_with(LOG_SUFFIX)) {',
+    to: '        if !name.ends_with(LOG_SUFFIX) {',
+    cmd: FWEB("logging::tests::prune_keeps_only_the_newest_and_never_touches_others"),
+  },
+  {
+    // 版本清单漏掉 sw.js：只改 Service Worker 时版本号不变，
+    // 注册地址不变 → 浏览器最多 24 小时才更新，用户一直跑旧缓存策略。
+    name: "210 Service Worker 不进版本清单（改了也不换注册地址）",
+    file: "crates/finweb/src/main.rs",
+    // 换成一份「目录里根本不存在」的名字：等价于清单为空，但类型对得上、能编译。
+    from: 'const VERSION_EXTRAS: [&str; 1] = ["sw.js"];',
+    to: 'const VERSION_EXTRAS: [&str; 1] = ["sw_missing.js"];',
+    cmd: FBIN("tests::service_worker_change_bumps_the_version_even_though_no_page_references_it"),
+  },
+  {
+    // index.html 里的 defer 被去掉一个：那个脚本又变成串行等待，
+    // 首屏重新退回 18 次往返。
+    name: "211 首页脚本少了 defer（首屏退回串行等待）",
+    file: "crates/finweb/static/index.html",
+    from: '<script defer src="/app-hr.js?v={{V}}"></script>',
+    to: '<script src="/app-hr.js?v={{V}}"></script>',
+    cmd: STATIC("real_index_wires_manifest_theme_color_and_defer_scripts"),
   },
 ];
 

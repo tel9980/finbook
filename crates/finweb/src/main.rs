@@ -19,19 +19,10 @@ use finweb::realm::RealmDb;
 use finweb::state::{BookRegistry, SessionStore, WebState};
 use tracing::{error, info};
 
-/// 初始化日志：默认 info 级（含 HTTP 访问日志），可用 RUST_LOG 调级
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
+    // 持有到进程结束：guard 一 drop，后台写盘线程就退，最后一批日志会丢
+    let _log_guard = finweb::logging::init();
     let listen = std::env::var("FINBOOK_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     // 账号库（全局账号 + 账套目录）
     let realm_path =
@@ -333,7 +324,10 @@ fn static_dir() -> PathBuf {
 /// 任何 JS/CSS 变更都会使版本号变化 → 首页 `?v=` 随之变化 → 浏览器缓存自动失效，
 /// 避免用户长期拿到旧版前端（曾因固定 `?v=20260101` 导致行为与样式不同步）。
 fn asset_version() -> String {
-    let dir = static_dir();
+    asset_version_of(&static_dir())
+}
+
+fn asset_version_of(dir: &std::path::Path) -> String {
     let mut latest: u128 = 0;
     // 清单必须覆盖 index.html 里带 `?v=` 的**每一个**脚本/样式表。漏一个，那个
     // 文件单独改动时版本号不变 → 浏览器按旧 URL 拿到旧的缓存副本（静态资源带
@@ -342,7 +336,7 @@ fn asset_version() -> String {
     //
     // 前端拆成 `app*.js` 之后硬编码更容易漏，所以改成**从 index.html 里扫**：
     // 页面引用了什么就统计什么，以后加一个脚本只改 index.html 一处即可。
-    for name in referenced_assets(&dir) {
+    for name in referenced_assets(dir) {
         if let Ok(meta) = std::fs::metadata(dir.join(name)) {
             if let Ok(m) = meta.modified() {
                 if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
@@ -358,12 +352,33 @@ fn asset_version() -> String {
     }
 }
 
-/// 从 `index.html` 里扫出它引用的 JS/CSS 文件名（如 `app.js`、`style.css`）。
+/// 从 `index.html` 里扫出它引用的静态资源文件名（`app.js`、`style.css`、
+/// `icon-192.png`、`manifest.webmanifest` 等）。
 ///
 /// 只认以 `/` 开头的引号内路径，`?v={{V}}` 之类的查询串在第一个 `?` 处截断。
 /// 扫不到（文件缺失或格式变了）时退回固定清单——退回只是「别把版本号搞成 dev」，
 /// 正确性仍然靠 index.html 单一来源：只要能读到页面，就与页面完全一致。
+/// 不进 `index.html`、但同样必须参与版本号计算的静态文件。
+///
+/// 目前只有 `sw.js`：它在运行时由 `registerServiceWorker()` 注册，地址是
+/// `/sw.js?v=<资源版本号>`，页面里没有它的 `<script>`。可是**它的内容一变，
+/// 注册地址就必须跟着变** —— 否则浏览器认为"还是同一个脚本"，最多每 24 小时
+/// 才主动查一次更新，升级后用户手里还跑着上一版的缓存策略（上一版若没写
+/// `/api/` 豁免，那就是在缓存业务数据）。
+const VERSION_EXTRAS: [&str; 1] = ["sw.js"];
+
 fn referenced_assets(dir: &std::path::Path) -> Vec<String> {
+    let mut names = referenced_assets_from_page(dir);
+    for extra in VERSION_EXTRAS {
+        // 只在文件确实存在时算进去：目录里还没有这个文件时不该把它塞进清单
+        if dir.join(extra).is_file() && !names.iter().any(|n| n == extra) {
+            names.push(extra.to_string());
+        }
+    }
+    names
+}
+
+fn referenced_assets_from_page(dir: &std::path::Path) -> Vec<String> {
     const FALLBACK: [&str; 4] = ["app.js", "style.css", "util.js", "icons.js"];
     let html = match std::fs::read_to_string(dir.join("index.html")) {
         Ok(h) => h,
@@ -383,7 +398,15 @@ fn referenced_assets(dir: &std::path::Path) -> Vec<String> {
         if file.is_empty() || file.contains("{{") {
             continue;
         }
-        if !(file.ends_with(".js") || file.ends_with(".css")) {
+        if !(file.ends_with(".js")
+            || file.ends_with(".css")
+            // 图标与 manifest 也计入版本：只改图标（换个 logo、修个尺寸）时
+            // 浏览器手里那份 `icon-192.png?v=<旧版本号>` 会一直命中 immutable 缓存，
+            // 装出来的 PWA 图标就还是旧的 —— 而用户唯一能做的「重新安装」也会
+            // 因为 manifest 的 URL 没变而复用缓存。
+            || file.ends_with(".png")
+            || file.ends_with(".webmanifest"))
+        {
             continue;
         }
         if !names.iter().any(|n| n == file) {
@@ -394,5 +417,132 @@ fn referenced_assets(dir: &std::path::Path) -> Vec<String> {
         FALLBACK.iter().map(|s| s.to_string()).collect()
     } else {
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一个临时静态目录（含 index.html），返回其路径。
+    fn tmp_static(name: &str, html: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("finbook_assets_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), html).unwrap();
+        dir
+    }
+
+    /// index.html 里引用的每个真实文件都必须进版本号计算。
+    ///
+    /// 这不是"多统计几个无所谓"的洁癖：静态资源带一年期 `immutable`，
+    /// 漏统计的文件改动后 URL 不变 → 浏览器**永远**拿到旧副本，直到别的文件
+    /// 也被改（历史上 `icons.js` 就这么漏过一次）。PWA 的图标与 manifest 同理，
+    /// 而且它们的缓存还多一层 —— 装好的应用在系统里存着一份图标副本。
+    #[test]
+    fn every_referenced_asset_counts_toward_the_version() {
+        let dir = tmp_static(
+            "version",
+            r#"<link rel="manifest" href="/manifest.webmanifest?v={{V}}" />
+<link rel="apple-touch-icon" href="/icon-180.png?v={{V}}" />
+<link rel="stylesheet" href="/style.css?v={{V}}" />
+<script defer src="/util.js?v={{V}}"></script>"#,
+        );
+        let got = referenced_assets(&dir);
+        assert_eq!(
+            got,
+            vec![
+                "manifest.webmanifest",
+                "icon-180.png",
+                "style.css",
+                "util.js"
+            ],
+            "扫出来的清单与页面引用必须一一对应"
+        );
+        // 不存在的文件不该让版本号崩：metadata 失败就跳过（实测首次部署常见）
+        for n in &got {
+            let _ = std::fs::metadata(dir.join(n));
+        }
+    }
+
+    /// index.html 读不到时退回固定清单，而不是返回空 —— 空清单会让
+    /// `asset_version()` 恒为 `"dev"`，所有资源 URL 都不带版本号，
+    /// 于是每次升级后都靠用户手动刷新。
+    #[test]
+    fn missing_index_falls_back_instead_of_returning_empty() {
+        let dir = std::env::temp_dir().join("finbook_assets_missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let got = referenced_assets(&dir);
+        assert!(!got.is_empty(), "读不到 index.html 也不能返回空清单");
+        assert!(
+            got.contains(&"style.css".to_string()),
+            "回退清单要含 style.css"
+        );
+    }
+
+    /// 首页引用的就是真实存在的那批文件 —— 防止改了 index.html 却忘了加文件。
+    ///
+    /// 这条直接读仓库里的真 index.html，改坏 `<script src>` 会当场红。
+    #[test]
+    fn the_real_index_references_files_that_exist() {
+        let dir = static_dir();
+        let names = referenced_assets(&dir);
+        assert!(
+            names.len() >= 20,
+            "index.html 应至少引用 20 个资源（18 个脚本 + 样式 + manifest 等），实际 {}",
+            names.len()
+        );
+        for n in &names {
+            assert!(
+                dir.join(n).is_file(),
+                "index.html 引用了不存在的文件：{n}（静态目录 {}）",
+                dir.display()
+            );
+        }
+        assert!(
+            names.iter().any(|n| n == "sw.js"),
+            "sw.js 虽由 JS 在运行时注册（页面里没有它的 <script>），也必须进版本清单：它的内容一变，\
+             注册地址就得变，否则浏览器最多 24 小时才查一次更新，用户会一直跑旧缓存策略"
+        );
+    }
+
+    /// 只改 `sw.js` 也必须让版本号变化。
+    ///
+    /// 这是 PWA 特有的坑：`sw.js` 不写进 index.html（由 JS 注册），所以从页面扫
+    /// 出来的清单里本来没有它。可注册地址是 `/sw.js?v=<版本号>` —— 版本号不变，
+    /// 注册地址就不变，浏览器把它当成"同一个脚本"，最多每 24 小时才查一次更新。
+    /// 结果就是：上一版 SW 的缓存策略（比如没有 `/api/` 豁免）继续在新版本上生效。
+    #[test]
+    fn service_worker_change_bumps_the_version_even_though_no_page_references_it() {
+        let dir = tmp_static(
+            "sw_version",
+            r#"<link rel="stylesheet" href="/style.css?v={{V}}" />"#,
+        );
+        std::fs::write(dir.join("style.css"), "body{}").unwrap();
+        std::fs::write(dir.join("sw.js"), "// v1").unwrap();
+        let before = asset_version_of(&dir);
+        assert_ne!(before, "dev", "有真实文件时版本号不该是 dev");
+
+        // 把 mtime 明确推到未来，等价于"只改了 sw.js"
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+        std::fs::write(dir.join("sw.js"), "// v2").unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("sw.js"))
+            .unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+
+        let after = asset_version_of(&dir);
+        assert_ne!(
+            before, after,
+            "sw.js 改了但版本号没变 —— 浏览器会一直用旧的 Service Worker"
+        );
+
+        let names = referenced_assets(&dir);
+        assert!(
+            names.iter().any(|n| n == "sw.js"),
+            "sw.js 必须在版本清单里，实际清单：{names:?}"
+        );
     }
 }
