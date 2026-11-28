@@ -750,6 +750,9 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
     if s.is_empty() {
         return None;
     }
+    // 支付宝/微信/部分网银的日期列带时分秒（`2026-01-06 10:00:00`、`2026-01-06T10:00`）。
+    // 不切掉的话整张表会被判成「日期无法识别」——而这恰恰是最常见的导出格式。
+    let s = s.split([' ', 'T']).next().unwrap_or(s).trim();
     for f in ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"] {
         if let Ok(d) = NaiveDate::parse_from_str(s, f) {
             return Some(d);
@@ -824,7 +827,7 @@ pub fn import_template() -> fincore::batch::Template {
             "把借贷两列对调一下再粘，否则自动勾对不上。".to_string(),
             "银行给的表只有一列金额也行：写成「日期,摘要,结算号,金额,余额」，支出记负数。"
                 .to_string(),
-            "第一列不是日期会被当表头跳过 —— 表头只能放第一行。".to_string(),
+            "表头可以照抄网银导出的原件（工行「交易日期」、招行「账号」在前、支付宝\n                       「收/支」配单列金额都认）——导入时按列名取数，不要求按上面的顺序。".to_string(),
             "填完后回软件：银行对账页点「导入 CSV」→「从 Excel 文件载入」直接读进来。".to_string(),
         ],
     }
@@ -869,6 +872,183 @@ fn existing_hashes(db: &Db, period: Period, account: &str) -> DbResult<Vec<Strin
     Ok(rows)
 }
 
+/// 国内网银 / 支付平台导出的表头在第几列、叫什么，各家都不一样，但词汇量很小。
+///
+/// 只按列序解析时，真实导出的表会整片错位：工行把「交易日期」放第 1 列、招行前面
+/// 还有一列「账号」、支付宝导出带「收/支」而金额只有一列 —— 用户看到的是
+/// 「日期无法识别，已跳过」刷一屏，只能手工删列重排。
+///
+/// 所以先认表头：认出来就按名字取列，认不出来退回原来的按列序（粘贴纯数据时
+/// 根本没有表头，那条路不能断）。
+const COL_ALIASES: &[(&str, &[&str])] = &[
+    (
+        "date",
+        &[
+            "交易日期",
+            "日期",
+            "业务日期",
+            "记账日期",
+            "入账日期",
+            "发生日期",
+            "交易日",
+            "交易时间",
+            "记账时间",
+        ],
+    ),
+    (
+        "summary",
+        &[
+            "摘要",
+            "交易摘要",
+            "用途",
+            "交易用途",
+            "交易说明",
+            "说明",
+            "备注",
+            "附言",
+            "对方户名",
+            "对方名称",
+            "交易对方",
+        ],
+    ),
+    (
+        "settle_no",
+        &[
+            "结算号",
+            "凭证号",
+            "凭证号码",
+            "交易流水号",
+            "流水号",
+            "交易单号",
+            "单号",
+            "交易序号",
+            "业务编号",
+        ],
+    ),
+    (
+        "debit",
+        &[
+            "借方发生额",
+            "借方金额",
+            "借方",
+            "支出金额",
+            "支出",
+            "付款金额",
+            "转出金额",
+            "支出发生额",
+        ],
+    ),
+    (
+        "credit",
+        &[
+            "贷方发生额",
+            "贷方金额",
+            "贷方",
+            "收入金额",
+            "收入",
+            "收款金额",
+            "转入金额",
+            "收入发生额",
+        ],
+    ),
+    ("amount", &["发生额", "交易金额", "金额", "本次金额"]),
+    ("balance", &["余额", "账户余额", "交易后余额", "可用余额"]),
+    (
+        "direction",
+        &[
+            "收支",
+            "借贷标志",
+            "收付标志",
+            "交易类型",
+            "资金方向",
+            "方向",
+        ],
+    ),
+];
+
+/// 表头 → 列下标。`None` 表示这一列不存在。
+#[derive(Debug, Default, Clone, Copy)]
+struct ColumnMap {
+    date: usize,
+    summary: Option<usize>,
+    settle_no: Option<usize>,
+    debit: Option<usize>,
+    credit: Option<usize>,
+    amount: Option<usize>,
+    balance: Option<usize>,
+    direction: Option<usize>,
+}
+
+/// 记一个「一格表头」命中了哪个别名。比较时去掉空白与全角括号里那段说明
+/// （「交易金额(元)」「借方发生额（人民币）」），只留主名。
+fn alias_of(cell: &str) -> Option<&'static str> {
+    let mut name = cell.trim().to_string();
+    // 去掉括号补充说明：网银表头常写「交易金额（元）」
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']')] {
+        if let Some(i) = name.find(open) {
+            if let Some(j) = name.rfind(close) {
+                if j > i {
+                    name = name[..i].to_string();
+                }
+            }
+        }
+    }
+    // 去掉空白与斜杠：「收/支」「收/付款」是支付宝/微信账单的原样表头
+    let name = name.replace([' ', '\u{3000}', '\t', '/', '\\', '·', '.', ':'], "");
+    COL_ALIASES
+        .iter()
+        .find(|(_, al)| al.iter().any(|a| a.eq_ignore_ascii_case(&name)))
+        .map(|(k, _)| *k)
+}
+
+/// 把表头单元格解析成列映射。认不出日期列就返回 `None`（当作没有表头）。
+fn map_header(cells: &[String]) -> Option<ColumnMap> {
+    let mut m = ColumnMap::default();
+    let mut got_date = false;
+    for (i, c) in cells.iter().enumerate() {
+        match alias_of(c) {
+            Some("date") if !got_date => {
+                m.date = i;
+                got_date = true;
+            }
+            Some("summary") if m.summary.is_none() => m.summary = Some(i),
+            Some("settle_no") if m.settle_no.is_none() => m.settle_no = Some(i),
+            Some("debit") if m.debit.is_none() => m.debit = Some(i),
+            Some("credit") if m.credit.is_none() => m.credit = Some(i),
+            Some("amount") if m.amount.is_none() => m.amount = Some(i),
+            Some("balance") if m.balance.is_none() => m.balance = Some(i),
+            Some("direction") if m.direction.is_none() => m.direction = Some(i),
+            // 「交易类型」既是方向别名也可能是摘要别名：谁先占谁用，剩下的忽略
+            _ => {}
+        }
+    }
+    if !got_date {
+        return None;
+    }
+    // 一列都没有金额列 → 这个表头等于没用（可能只是恰好有「日期」两个字）
+    if m.debit.is_none() && m.credit.is_none() && m.amount.is_none() {
+        return None;
+    }
+    Some(m)
+}
+
+/// 方向列写着「支出 / 借 / 付」一律算支出。
+fn direction_is_out(text: &str) -> Option<bool> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    const OUT: &[&str] = &["支出", "支", "借", "付款", "出", "转出", "支取"];
+    const IN: &[&str] = &["收入", "收", "贷", "收款", "入", "转入", "存入"];
+    if OUT.iter().any(|k| t.contains(k)) && !IN.iter().any(|k| t.contains(k)) {
+        return Some(true);
+    }
+    if IN.iter().any(|k| t.contains(k)) && !OUT.iter().any(|k| t.contains(k)) {
+        return Some(false);
+    }
+    None
+}
+
 pub fn import_csv(
     db: &Db,
     period: Period,
@@ -883,45 +1063,119 @@ pub fn import_csv(
     // 这样「同一个月导两次」「两个月的回单有重叠日」都不会重复登记。
     let mut seen: std::collections::HashSet<String> =
         existing_hashes(db, period, account)?.into_iter().collect();
+
+    // 表头只可能在**第一行**（各家网银都是这样）。认出来就按名字取列，
+    // 认不出来退回按列序 —— 用户直接粘贴纯数据时没有表头，那条路不能断。
+    let mut columns: Option<ColumnMap> = None;
+    let mut header_seen = false;
+
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim().trim_start_matches('\u{feff}');
         if line.is_empty() {
             continue;
         }
         let f = split_csv(line);
-        // 表头：第一列不是合法日期就跳过
-        if i == 0 && parse_date(&f[0]).is_none() {
-            continue;
-        }
-        let date = match parse_date(f.first().unwrap_or(&String::new())) {
-            Some(d) => d,
-            None => {
-                warns.push(format!("第 {} 行：日期无法识别，已跳过", i + 1));
+
+        // 第一行：先当表头认一认。
+        if !header_seen {
+            header_seen = true;
+            if let Some(m) = map_header(&f) {
+                columns = Some(m);
+                continue; // 这一行是表头，不导入
+            }
+            // 认不出表头：若第一列本来就不是日期，按旧逻辑当表头跳过
+            if parse_date(&f[0]).is_none() {
                 continue;
             }
+        }
+
+        let cell = |idx: Option<usize>| -> String {
+            idx.and_then(|k| f.get(k)).cloned().unwrap_or_default()
         };
-        if f.len() < 3 {
+
+        let date = match columns {
+            Some(m) => match parse_date(&cell(Some(m.date))) {
+                Some(d) => d,
+                None => {
+                    warns.push(format!("第 {} 行：日期无法识别，已跳过", i + 1));
+                    continue;
+                }
+            },
+            None => match parse_date(f.first().unwrap_or(&String::new())) {
+                Some(d) => d,
+                None => {
+                    warns.push(format!("第 {} 行：日期无法识别，已跳过", i + 1));
+                    continue;
+                }
+            },
+        };
+        if f.len() < 3 && columns.is_none() {
             warns.push(format!("第 {} 行：列数不足，已跳过", i + 1));
             continue;
         }
-        let summary = f.get(1).cloned().unwrap_or_default();
-        let settle_no = f.get(2).cloned().unwrap_or_default();
 
-        let (debit, credit, balance) = if f.len() >= 6 {
-            let d = parse_money(f.get(3).unwrap_or(&String::new()));
-            let c = parse_money(f.get(4).unwrap_or(&String::new()));
-            (d, c, parse_money(f.get(5).unwrap_or(&String::new())))
-        } else {
-            // 单金额列
-            let v = parse_money(f.get(3).unwrap_or(&String::new()));
-            let bal = parse_money(f.get(4).unwrap_or(&String::new()));
-            if v.is_negative() {
-                (Money::ZERO, v.abs(), bal)
-            } else {
-                (v, Money::ZERO, bal)
+        let (summary, settle_no, debit, credit, balance) = match columns {
+            Some(m) => {
+                let summary = match m.summary {
+                    Some(k) => cell(Some(k)),
+                    // 认了表头但没认出摘要列：留空并说一声，别静默吞掉
+                    None => {
+                        if i == 1 {
+                            warns.push(
+                                "表头里没认出「摘要」列，摘要留空；自动勾对只能靠金额与日期判断"
+                                    .to_string(),
+                            );
+                        }
+                        String::new()
+                    }
+                };
+                let mut debit = parse_money(&cell(m.debit));
+                let mut credit = parse_money(&cell(m.credit));
+                if m.debit.is_none() && m.credit.is_none() {
+                    // 只有一列金额：靠方向列或正负号拆借贷
+                    let v = parse_money(&cell(m.amount));
+                    let out =
+                        direction_is_out(&cell(m.direction)).unwrap_or_else(|| v.is_negative());
+                    if out {
+                        credit = v.abs();
+                    } else {
+                        debit = v;
+                    }
+                }
+                (
+                    summary,
+                    cell(m.settle_no),
+                    debit,
+                    credit,
+                    parse_money(&cell(m.balance)),
+                )
+            }
+            None => {
+                let summary = f.get(1).cloned().unwrap_or_default();
+                let settle_no = f.get(2).cloned().unwrap_or_default();
+                if f.len() >= 6 {
+                    (
+                        summary,
+                        settle_no,
+                        parse_money(f.get(3).unwrap_or(&String::new())),
+                        parse_money(f.get(4).unwrap_or(&String::new())),
+                        parse_money(f.get(5).unwrap_or(&String::new())),
+                    )
+                } else {
+                    // 单金额列：正数收入、负数支出
+                    let v = parse_money(f.get(3).unwrap_or(&String::new()));
+                    let bal = parse_money(f.get(4).unwrap_or(&String::new()));
+                    if v.is_negative() {
+                        (summary, settle_no, Money::ZERO, v.abs(), bal)
+                    } else {
+                        (summary, settle_no, v, Money::ZERO, bal)
+                    }
+                }
             }
         };
 
+        // 两边都填了（个别网银导出两列都写数）就原样照抄，交给后面的勾对；
+        // 两边都是零才算空行——这种行导进去会把对账页变成一片 0.00。
         if debit.is_zero() && credit.is_zero() {
             warns.push(format!("第 {} 行：金额为零，已跳过", i + 1));
             continue;
@@ -1239,6 +1493,75 @@ mod tests {
                    2026-01-06,收到尾款,SN001,1000.00,0.00,103000.00\n";
         let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
         assert_eq!(n, 3, "三行内容各不相同，都该入库：{w:?}");
+    }
+
+    /// 真实网银导出的表头不是「日期,摘要,结算号,借方,贷方,余额」这一套：
+    /// 工行第 1 列是「交易日期」、招行前面多一列「账号」、支付宝/微信只有一列
+    /// 「金额」配一列「收/支」。按列序解析会把整张表读歪，用户看到的是
+    /// 「日期无法识别，已跳过」刷一屏。
+    ///
+    /// 这三条都是照真实导出的表结构写的（列序故意与模板不同）。
+    #[test]
+    fn import_reads_icbc_style_header_by_name_not_by_position() {
+        let db = tmpdb("hdr_icbc");
+        let p = Period::new(2026, 1).unwrap();
+        // 工行：账号在最前，日期在第 2 列，且「借方/贷方」是银行视角（借=支出）
+        let csv = "账号,交易日期,摘要,凭证号,借方发生额,贷方发生额,余额\n\
+                   622202,2026-01-06,收到货款,SN001,,1000.00,101000.00\n\
+                   622202,2026-01-20,支付手续费,SN002,15.00,,100985.00\n";
+        let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
+        assert_eq!(n, 2, "两行都该入库：{w:?}");
+        let rows = list(&db, p, "100201").unwrap();
+        // 第 2 列才是日期，不该整表错位
+        assert_eq!(
+            rows[0].biz_date.format("%Y-%m-%d").to_string(),
+            "2026-01-06"
+        );
+        assert_eq!(rows[0].summary, "收到货款");
+        assert_eq!(rows[0].credit.fmt_plain(), "1000.00");
+        assert_eq!(rows[0].debit, Money::ZERO);
+        assert_eq!(
+            rows[1].biz_date.format("%Y-%m-%d").to_string(),
+            "2026-01-20"
+        );
+        assert_eq!(rows[1].debit.fmt_plain(), "15.00", "借方列才是支出");
+        assert_eq!(rows[1].credit, Money::ZERO);
+    }
+
+    #[test]
+    fn import_uses_direction_column_when_only_one_amount_column() {
+        let db = tmpdb("hdr_alipay");
+        let p = Period::new(2026, 1).unwrap();
+        // 支付宝/微信账单：一列金额 + 一列「收/支」，没有借贷两列
+        let csv = "交易时间,交易对方,商品说明,金额,收/支,交易单号\n\
+                   2026-01-06 10:00:00,某客户,货款,1000.00,收入,SN001\n\
+                   2026-01-07 11:00:00,某供应商,材料款,300.00,支出,SN002\n";
+        let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
+        assert_eq!(n, 2, "两行都该入库：{w:?}");
+        let rows = list(&db, p, "100201").unwrap();
+        assert_eq!(rows[0].debit.fmt_plain(), "1000.00", "收入进借方");
+        assert_eq!(rows[0].credit, Money::ZERO);
+        assert_eq!(rows[1].credit.fmt_plain(), "300.00", "支出进贷方");
+        assert_eq!(rows[1].debit, Money::ZERO);
+        // 日期列前面有时分秒也要能解析
+        assert_eq!(
+            rows[1].biz_date.format("%Y-%m-%d").to_string(),
+            "2026-01-07"
+        );
+    }
+
+    /// 认不出表头时必须退回按列序 —— 用户直接粘贴无表头的纯数据是常态。
+    #[test]
+    fn import_falls_back_to_column_order_without_header() {
+        let db = tmpdb("hdr_none");
+        let p = Period::new(2026, 1).unwrap();
+        let csv = "2026-01-06,收到货款,SN001,1000.00,0.00,101000.00\n";
+        let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
+        assert_eq!(n, 1, "{w:?}");
+        let rows = list(&db, p, "100201").unwrap();
+        assert_eq!(rows[0].summary, "收到货款");
+        assert_eq!(rows[0].settle_no, "SN001");
+        assert_eq!(rows[0].debit.fmt_plain(), "1000.00");
     }
 
     #[test]

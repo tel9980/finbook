@@ -992,7 +992,7 @@ async function viewBank(main) {
   };
   if ($("#bk-import", main)) $("#bk-import", main).onclick = () => {
     const m = modal(`<h3>导入银行对账单</h3>
-      <div class="muted" style="font-size:12px;margin-bottom:6px">每行一条，逗号/制表符/分号分隔。支持：日期,摘要,结算号,借方,贷方,余额 或 日期,摘要,结算号,金额,余额（负数支出）。首行表头自动跳过。</div>
+      <div class="muted" style="font-size:12px;margin-bottom:6px">每行一条，逗号/制表符/分号分隔。可以整表粘网银导出的原件：<b>认表头</b>（交易日期/摘要/凭证号/借方发生额/贷方发生额/余额，支付宝的「收/支」配单列金额也认），列序按名字取，不必先删列重排。<br>没有表头时按列序解析：日期,摘要,结算号,借方,贷方,余额 或 日期,摘要,结算号,金额,余额（负数支出）。同一份文件导两次不会重复登记。</div>
       <textarea id="bi-text" style="width:100%;height:220px;font-family:monospace" placeholder="2026-01-06,收到货款,SN001,1000.00,0.00,101000.00"></textarea>
       <div class="foot"><button class="btn primary" id="bi-ok">导入</button><button class="btn ghost" id="bi-cancel">取消</button></div>`);
     $("#bi-cancel", m).onclick = closeModal;

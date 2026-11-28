@@ -235,18 +235,25 @@ pub(super) async fn get_trial_balance(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::FinReport)?;
-    let (rows, totals) = trial_balance_data(&state, &user, &q)?;
-    let rows: Vec<TrialRow> = rows.iter().map(TrialRow::from_row).collect();
-    Ok(Json(json!({
-        "from": q.get("from").cloned().unwrap_or_default(),
-        "to": q.get("to").cloned().unwrap_or_default(),
-        "rows": rows,
-        "totals": {
-            "begin_debit": totals.begin_debit.fmt_money(), "begin_credit": totals.begin_credit.fmt_money(),
-            "debit": totals.period_debit.fmt_money(), "credit": totals.period_credit.fmt_money(),
-            "end_debit": totals.end_debit.fmt_money(), "end_credit": totals.end_credit.fmt_money(),
-        },
-    })))
+    // 试算平衡要按区间把每一条分录卷到科目上，是全套报表里最重的几条之一。
+    // 同步查询不要占 tokio worker（理由见 `get_workbench`），下同。
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AppError> {
+        let (rows, totals) = trial_balance_data(&state, &user, &q)?;
+        let rows: Vec<TrialRow> = rows.iter().map(TrialRow::from_row).collect();
+        Ok(json!({
+            "from": q.get("from").cloned().unwrap_or_default(),
+            "to": q.get("to").cloned().unwrap_or_default(),
+            "rows": rows,
+            "totals": {
+                "begin_debit": totals.begin_debit.fmt_money(), "begin_credit": totals.begin_credit.fmt_money(),
+                "debit": totals.period_debit.fmt_money(), "credit": totals.period_credit.fmt_money(),
+                "end_debit": totals.end_debit.fmt_money(), "end_credit": totals.end_credit.fmt_money(),
+            },
+        }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("试算平衡查询失败：{e}")))??;
+    Ok(Json(out))
 }
 
 /// 科目明细账（链7 数字钻取）：期初 + 分录逐笔 + 合计；行点击可开凭证
@@ -256,7 +263,6 @@ pub(super) async fn account_detail_ep(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::FinReport)?;
-    let db = &user.db;
     let (from, to) = report_range(&state, &user, &q)?;
     let account = q
         .get("account")
@@ -270,19 +276,28 @@ pub(super) async fn account_detail_ep(
     if !user.user.can_see_account(&account) {
         return Err(AppError::forbidden("无权查看该科目"));
     }
-    let (begin, rows) = findb::balances::account_detail(db, &account, from, to)?;
-    let (td, tc): (Money, Money) = rows.iter().fold((Money::ZERO, Money::ZERO), |(ad, ac), r| {
-        (ad + r.debit, ac + r.credit)
-    });
-    Ok(Json(json!({
-        "account": account,
-        "from": period_to_str(from),
-        "to": period_to_str(to),
-        "begin": begin,
-        "rows": rows,
-        "total_debit": td,
-        "total_credit": tc,
-    })))
+    // 明细账要按区间逐笔回放，是报表里最重的几条查询之一（`cargo bench -p findb
+    // --bench balances` 的 account_detail 就是盯它的）。同步查询别占 tokio worker，
+    // 见 `get_workbench` 上的同一段说明。
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AppError> {
+        let (begin, rows) = findb::balances::account_detail(&user.db, &account, from, to)?;
+        let (td, tc): (Money, Money) =
+            rows.iter().fold((Money::ZERO, Money::ZERO), |(ad, ac), r| {
+                (ad + r.debit, ac + r.credit)
+            });
+        Ok(json!({
+            "account": account,
+            "from": period_to_str(from),
+            "to": period_to_str(to),
+            "begin": begin,
+            "rows": rows,
+            "total_debit": td,
+            "total_credit": tc,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("明细账查询失败：{e}")))??;
+    Ok(Json(out))
 }
 
 pub(super) async fn print_trial_balance(
@@ -687,22 +702,24 @@ pub(super) async fn get_balance_sheet(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::FinReport)?;
-    let db = &user.db;
-    let (from, to) = report_range(&state, &user, &q)?;
-    let t = statement_table(
-        db,
-        &user,
-        "balance_sheet",
-        from,
-        to,
-        vec![
-            Box::new(fincore::report::identity),
-            Box::new(fincore::report::to_begin),
-        ],
-    )?;
-    Ok(Json(
-        json!({ "from": period_to_str(from), "to": period_to_str(to), "table": table_json(&t) }),
-    ))
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AppError> {
+        let (from, to) = report_range(&state, &user, &q)?;
+        let t = statement_table(
+            &user.db,
+            &user,
+            "balance_sheet",
+            from,
+            to,
+            vec![
+                Box::new(fincore::report::identity),
+                Box::new(fincore::report::to_begin),
+            ],
+        )?;
+        Ok(json!({ "from": period_to_str(from), "to": period_to_str(to), "table": table_json(&t) }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("资产负债表查询失败：{e}")))??;
+    Ok(Json(out))
 }
 
 pub(super) async fn print_balance_sheet(
@@ -742,19 +759,21 @@ pub(super) async fn get_income_statement(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::FinReport)?;
-    let db = &user.db;
-    let (from, to) = report_range(&state, &user, &q)?;
-    let t = statement_table(
-        db,
-        &user,
-        "income_statement",
-        from,
-        to,
-        vec![Box::new(fincore::report::identity), Box::new(to_ytd)],
-    )?;
-    Ok(Json(
-        json!({ "from": period_to_str(from), "to": period_to_str(to), "table": table_json(&t) }),
-    ))
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AppError> {
+        let (from, to) = report_range(&state, &user, &q)?;
+        let t = statement_table(
+            &user.db,
+            &user,
+            "income_statement",
+            from,
+            to,
+            vec![Box::new(fincore::report::identity), Box::new(to_ytd)],
+        )?;
+        Ok(json!({ "from": period_to_str(from), "to": period_to_str(to), "table": table_json(&t) }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("利润表查询失败：{e}")))??;
+    Ok(Json(out))
 }
 
 /// 可分析的维度：与桌面端「多维损益」一致（现金流量与银行账户不是损益分析维度）
@@ -887,13 +906,15 @@ pub(super) async fn get_cash_flow(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::FinReport)?;
-    let db = &user.db;
+    // 现金流量表要扫全部带现金流量项目的分录，本期加前期一起算，是全套报表里最重的一张。
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AppError> {
     let (from, to) = report_range(&state, &user, &q)?;
     // 本期 + 上期一起算：只给本期净额没法判断「是好是坏」
-    let (cf, prev_cf) = findb::reports::cash_flow_compare(db, from, to, Some(&user.user))?;
+    let (cf, prev_cf) =
+        findb::reports::cash_flow_compare(&user.db, from, to, Some(&user.user))?;
     let (pf, pt) = findb::reports::prior_range(from, to);
     let line = |l: &fincore::report::cashflow::CashFlowLine| json!({ "code": l.code, "name": l.name, "inflow": l.inflow.fmt_money(), "outflow": l.outflow.fmt_money(), "net": l.net.fmt_money() });
-    Ok(Json(json!({
+    Ok(json!({
         "from": period_to_str(from), "to": period_to_str(to),
         "operating": cf.operating.iter().map(line).collect::<Vec<_>>(),
         "operating_net": cf.operating_net.fmt_money(),
@@ -921,7 +942,11 @@ pub(super) async fn get_cash_flow(
             "operating_net": (cf.operating_net - prev_cf.operating_net).fmt_money(),
             "net_increase": (cf.net_increase - prev_cf.net_increase).fmt_money(),
         },
-    })))
+    }))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("现金流量表查询失败：{e}")))??;
+    Ok(Json(out))
 }
 
 pub(super) async fn print_cash_flow(

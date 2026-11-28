@@ -1660,10 +1660,10 @@ const MUT = [
   {
     // 只看本期有没有单据：这个月没开销售单，整块就消失；下个月开了一张又冒出来。
     // 同一块区域时有时无，比一直显示更让人糊涂。
-    name: "㊿ 业务域只看本期有没有单据",
+    name: "㊿ 业务域不判有没有数据，一律显示",
     file: "crates/findb/src/workbench.rs",
-    from: "            let sql = format!(\"SELECT COUNT(*) FROM \\\"{t}\\\" LIMIT 1\");",
-    to: "            let sql = format!(\"SELECT COUNT(*) FROM \\\"{t}\\\" WHERE period=?1 LIMIT 1\");\n            let _ = crate::periods::current_period(db);",
+    from: "            if table_has_any_row(db, t) {",
+    to: "            if true {",
     cmd: ["test", "-p", "findb", "--lib", "workbench::tests::active_domains_only_lists_used_modules"],
   },
   {
@@ -2782,18 +2782,82 @@ const MUT = [
   {
     name: "195 ANALYZE 永不判定到期（统计永远停在建库那天，越用越慢）",
     file: "crates/findb/src/lib.rs",
-    from: "        let Some(last) = self.meta_get(META_LAST_ANALYZE) else {\n            return true;\n        };",
-    to: "        let Some(last) = self.meta_get(META_LAST_ANALYZE) else {\n            return false;\n        };",
+    from: "        let Some(last) = self.meta_get(key) else {\n            return true;\n        };",
+    to: "        let Some(last) = self.meta_get(key) else {\n            return false;\n        };",
     cmd: ["test", "-p", "findb", "--lib", "tests::analyze_if_due_runs_once_per_window_and_stamps_the_time"],
   },
   {
     name: "196 真跑了 ANALYZE 却回报「没跑」（统计刷新了但没人能在日志里看见）",
     file: "crates/findb/src/lib.rs",
-    from: "        )?;\n        Ok(true)\n    }\n\n    /// 完整性检查",
-    to: "        )?;\n        Ok(false)\n    }\n\n    /// 完整性检查",
+    from: "        self.meta_mark_run(META_LAST_ANALYZE)?;\n        Ok(true)\n    }",
+    to: "        self.meta_mark_run(META_LAST_ANALYZE)?;\n        Ok(false)\n    }",
     cmd: ["test", "-p", "findb", "--lib", "tests::analyze_if_due_runs_once_per_window_and_stamps_the_time"],
   },
-
+  {
+    // 代际号常量 = 共用缓存永不失效：别的请求写完，报表还把上一次的口径端出来。
+    // 这种错最难发现——数字是对的、只是旧的，功能测试全绿。
+    name: "197 缓存代际号固定不变（跨请求读到旧口径）",
+    file: "crates/findb/src/lib.rs",
+    from: "    fn current_gen(&self) -> i64 {\n        let w = self.watch.lock().unwrap_or_else(|e| e.into_inner());\n        data_version_of(&w)\n    }",
+    to: "    fn current_gen(&self) -> i64 {\n        let _keep_field_used = &self.watch;\n        0\n    }",
+    cmd: ["test", "-p", "findb", "--lib", "tests::shared_cache_is_reused_across_connections_then_dropped_on_foreign_write"],
+  },
+  {
+    // 别的连接写过却不失效：同上，但改成「只比一次代际号就再也不比」的写法。
+    name: "198 代际号变化时不作废共用缓存",
+    file: "crates/findb/src/lib.rs",
+    from: "                if *g != gen {\n                    *g = gen;",
+    to: "                if *g != gen && false {\n                    *g = gen;",
+    cmd: ["test", "-p", "findb", "--lib", "tests::shared_cache_is_reused_across_connections_then_dropped_on_foreign_write"],
+  },
+  {
+    // 注销账套时不清缓存池：恢复账套后首页显示的仍是恢复前的数字。
+    name: "199 注销账套时保留旧缓存池",
+    file: "crates/finweb/src/state.rs",
+    from: "        self.evict_shared(key);\n    }",
+    to: "        let _ = &self.shared;\n    }",
+    cmd: ["test", "-p", "finweb", "--lib", "state::tests::unregister_evicts_shared_cache_of_that_book_only"],
+  },
+  {
+    // 银行导入不认表头：整表按列序解析，工行/招行那种列序直接错位。
+    name: "200 银行导入不认表头（整表按列序错位）",
+    file: "crates/findb/src/bank.rs",
+    from: "            if let Some(m) = map_header(&f) {",
+    to: "            if let Some(m) = None::<ColumnMap> {",
+    cmd: ["test", "-p", "findb", "--lib", "bank::tests::import_reads_icbc_style_header_by_name_not_by_position"],
+  },
+  {
+    // 日期列带时分秒时不切掉：支付宝/微信账单整表被判「日期无法识别」。
+    name: "201 日期列带时分秒就不认（支付宝账单整表跳过）",
+    file: "crates/findb/src/bank.rs",
+    from: "    let s = s.split([' ', 'T']).next().unwrap_or(s).trim();",
+    to: "    let s = s;",
+    cmd: ["test", "-p", "findb", "--lib", "bank::tests::import_uses_direction_column_when_only_one_amount_column"],
+  },
+  {
+    // 全局搜索回到「只搜单据与档案」：科目/发票/资产静默消失，用户只能翻侧栏。
+    name: "203 全局搜索不覆盖科目（跳不回明细账）",
+    file: "crates/finweb/src/handlers/export.rs",
+    from: "        \"SELECT code, name FROM account\n",
+    to: "        \"SELECT code, name FROM account_typo\n",
+    cmd: ["test", "-p", "finweb", "--test", "api", "misc::quick_search_covers_accounts_invoices_and_assets"],
+  },
+  {
+    // 科目命中不带筛选条件：跳到明细账但科目框是空的，用户还得再输一遍编码。
+    name: "204 科目命中不带科目筛选条件",
+    file: "crates/finweb/src/handlers/export.rs",
+    from: '                    "query": format!("account={}", row.0),',
+    to: '                    "query": "",',
+    cmd: ["test", "-p", "finweb", "--test", "api", "misc::quick_search_covers_accounts_invoices_and_assets"],
+  },
+  {
+    // 单列金额不看「收/支」：支出会被当成收入，借贷方向整体反掉。
+    name: "202 单列金额不看收/支方向（支出被当成收入）",
+    file: "crates/findb/src/bank.rs",
+    from: "                    let out =\n                        direction_is_out(&cell(m.direction)).unwrap_or_else(|| v.is_negative());",
+    to: "                    let out = v.is_negative();",
+    cmd: ["test", "-p", "findb", "--lib", "bank::tests::import_uses_direction_column_when_only_one_amount_column"],
+  },
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */

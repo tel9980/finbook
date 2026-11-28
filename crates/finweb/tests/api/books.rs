@@ -485,6 +485,80 @@ async fn audit_default_on_for_new_books() {
     );
 }
 
+/// 自动备份的文件名必须让界面认得出属于哪个账套，否则「备份了但列不出来」。
+///
+/// 回归背景：`Db::backup_auto` 产出的名字是 `auto_YYYYMMDD_HHMMSSmmm.fbk`，
+/// **没有账套 key 段**；而列表按 `auto_<stamp>_<key>.fbk` 认领。于是 Web 端定时
+/// 备份能成功写进共享的 `backups/`，却在界面上一条都看不到 —— 用户以为有备份，
+/// 真出事时才发现既恢复不了、也删不掉。这条用例直接跑真实的后台调用路径。
+#[tokio::test]
+async fn auto_backup_files_are_listed_for_their_own_book() {
+    let (state, _bd, _dir) = test_state();
+    let (_, sid) = login(&state, "boss", "Admin!2026").await;
+    // test_state 预置了归属 boss 的账套 b1，先切进去
+    assert_eq!(select_book(&state, &sid, "b1").await, StatusCode::OK);
+
+    // 走后台任务同一条路：auto_backup_if_due(共享 backups 目录, key, keep, hours)
+    let db = state.db_for("b1").unwrap();
+    let path = db
+        .auto_backup_if_due(state.books_dir.join("backups"), "b1", 5, 6)
+        .unwrap()
+        .expect("从没备份过，第一次必须真的产出文件");
+    drop(db);
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    assert!(path.exists(), "备份文件应落在磁盘上：{}", path.display());
+
+    // 列表必须能看到它 —— 这正是原来会漏掉的一步
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/backups", &sid))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list = body_string(resp).await;
+    assert!(
+        list.contains(&name),
+        "自动备份应出现在本账套的备份列表里（{name}）：{list}"
+    );
+}
+
+/// 自动备份的轮转不能动别的账套的文件。
+///
+/// `backups/` 是全局共享目录。若轮转按「目录下所有 auto_* 的总数」算，A 账套
+/// 每备份一次就删掉 B 账套一份 —— 越活跃的账套把别人删得越干净。
+#[tokio::test]
+async fn auto_backup_prune_never_touches_other_books() {
+    let (state, _bd, _dir) = test_state();
+    let (_, admin_sid) = login(&state, "boss", "Admin!2026").await;
+    let backups = state.books_dir.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+
+    // b1 的自动备份连做两次，保留份数 1 → 自己只留一份
+    let db = state.db_for("b1").unwrap();
+    let first = db.backup_auto_for_book(&backups, "b1", 1).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = db.backup_auto_for_book(&backups, "b1", 1).unwrap();
+    drop(db);
+    assert!(!first.exists(), "本账套旧的那份应被轮转删掉");
+    assert!(second.exists(), "本账套新的那份必须留着");
+
+    // 另一个账套的自动备份，同目录，不能被 b1 的轮转波及
+    let other = backups.join("auto_20260101_000000other.fbk");
+    std::fs::write(&other, b"other-book").unwrap();
+    let db = state.db_for("b1").unwrap();
+    let _ = db.backup_auto_for_book(&backups, "b1", 1).unwrap();
+    drop(db);
+    assert!(other.exists(), "别的账套的备份不能被本账套轮转删掉");
+
+    // 顺带确认：那条别的账套的文件不该出现在 b1 的列表里
+    assert_eq!(select_book(&state, &admin_sid, "b1").await, StatusCode::OK);
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/backups", &admin_sid))
+        .await
+        .unwrap();
+    let list = body_string(resp).await;
+    assert!(!list.contains("other"), "不该列出别的账套的备份：{list}");
+}
+
 /// 备份目录全局共享，但 list/restore 必须按账套隔离，不能跨租户读取/覆盖
 #[tokio::test]
 async fn backups_isolated_per_book() {
@@ -862,15 +936,20 @@ async fn readiness_probe_leaves_no_files_behind() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    // `-wal` / `-shm` 是 SQLite 自己在「有连接开着」时产生的旁挂文件，不是探针留的垃圾：
+    // 网页端会为每个账套常驻一条只读连接当缓存代际号（见 `BookRegistry::shared`），
+    // 只要那条连接在，这两个文件就在。它们的名字都以 `.fbk-` 结尾，不会被
+    // 「扫 .fbk 后缀」的注册逻辑当成新账套，所以留着无害。
     let names: Vec<String> = std::fs::read_dir(&bd)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.ends_with(".fbk-wal") && !n.ends_with(".fbk-shm"))
         .collect();
     assert_eq!(
         names.len(),
         1,
-        "探针跑完目录里应只剩账套本身，实际：{names:?}"
+        "探针跑完目录里应只剩账套本身（外加 WAL 旁挂文件），实际：{names:?}"
     );
     assert!(
         names[0].ends_with(".fbk"),

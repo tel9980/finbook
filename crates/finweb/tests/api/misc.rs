@@ -1859,6 +1859,86 @@ async fn quick_search_aux() {
     );
 }
 
+/// Ctrl+K 也搜科目、发票、固定资产。
+///
+/// 原来只搜单据与档案：会计想跳到某个科目看明细账，只能先在侧栏 69 项里翻，
+/// 或者在明细账页手输编码。发票号码是「精确命中」的典型场景，翻页找很费事。
+#[tokio::test]
+async fn quick_search_covers_accounts_invoices_and_assets() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+
+    // 一张发票（号码用少见数字，避免和别的用例互相命中）
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/invoices",
+            &sid,
+            serde_json::json!({
+                "id": 0, "kind": "in", "code": "044001900111", "number": "99008811",
+                "date": "2026-03-10", "buyer": "快搜采购方", "seller": "快搜销售方",
+                "amount_tax": "113.00", "amount": "100.00", "tax": "13.00",
+                "tax_rate": "0.13", "status": "pending", "memo": ""
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "建发票应成功");
+
+    // 三个关键字都是纯 ASCII（科目编码 / 发票号码 / 资产编码），不必再转义
+    async fn search(
+        state: &std::sync::Arc<WebState>,
+        sid: &str,
+        kw: &str,
+    ) -> Vec<serde_json::Value> {
+        let resp = handlers::router(state.clone())
+            .oneshot(authed_get(&format!("/api/quick-search?q={kw}"), sid))
+            .await
+            .unwrap();
+        let r: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        r["rows"].as_array().cloned().unwrap_or_default()
+    }
+
+    // 科目：命中后要带「跳明细账 + 已填科目编码」的字段，否则用户还得再输一遍
+    let rows = search(&state, &sid, "1002").await;
+    let acc = rows
+        .iter()
+        .find(|x| x["kind"] == "account" && x["id"] == "1002")
+        .unwrap_or_else(|| panic!("应搜到科目 1002：{rows:?}"));
+    assert_eq!(acc["view"], "ledger", "科目应跳明细账：{acc}");
+    assert_eq!(acc["query"], "account=1002", "要带上科目筛选条件：{acc}");
+
+    // 发票：按号码精确命中，跳发票页
+    let rows = search(&state, &sid, "99008811").await;
+    assert!(
+        rows.iter()
+            .any(|x| x["kind"] == "invoice" && x["view"] == "invoices" && x["sub"] == "2026-03-10"),
+        "应搜到发票并带日期：{rows:?}"
+    );
+
+    // 固定资产：编码命中
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/assets",
+            &sid,
+            serde_json::json!({
+                "id": 0, "code": "KC9901", "name": "快搜资产", "category": "机器设备",
+                "spec": "", "dept": "财务部", "asset_account": "160101", "dep_account": "1602",
+                "expense_account": "660201", "original_value": "10000.00",
+                "residual_rate": "0.05", "life_months": 60, "method": "straight",
+                "start_period": 202601, "memo": ""
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "建固定资产应成功");
+    let rows = search(&state, &sid, "KC9901").await;
+    assert!(
+        rows.iter()
+            .any(|x| x["kind"] == "asset" && x["view"] == "assets"),
+        "应搜到固定资产：{rows:?}"
+    );
+}
+
 /// 单据下推与追溯（对标金蝶源单→目标单）：审批 → 下推PO → 双向链 → 到货流水并入 → 拆单。
 #[tokio::test]
 async fn doc_push_chain() {

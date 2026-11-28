@@ -800,8 +800,15 @@ const LOADING_PLACEHOLDERS = /^(加载中|加载中…|加载中\.\.\.|加载)$/
 const EMPTY_PLACEHOLDERS = /^(暂无数据|无数据|没有数据|暂无|空空如也|—|-|)$/;
 function emptyStateHtml(table, mode, detail) {
   const t = (table.dataset || {}) ;
-  const title = t.emptyTitle || (mode === "error" ? "加载失败" : mode === "noperm" ? "没有权限" : "暂无数据");
-  const hint = t.emptyHint || (mode === "error" ? "数据没能取回来，可能是网络问题或会话过期。" : "");
+  // 默认标题带上「这是哪个页面的空」。全站 155 张表，一张张写 data-empty-title
+  // 不现实，而光秃秃一句「暂无数据」不回答用户真正的问题：是这块本来就没有，
+  // 还是我筛选条件写错了、该换个期间看看。带上页面名后至少能定位到「这里」。
+  const page = navLabel(state.view);
+  const title = t.emptyTitle || (mode === "error" ? "加载失败"
+    : mode === "noperm" ? "没有权限"
+    : page ? `「${page}」里还没有数据` : "暂无数据");
+  const hint = t.emptyHint || (mode === "error" ? "数据没能取回来，可能是网络问题或会话过期。"
+    : mode === "noperm" ? "" : "换个期间或清掉筛选条件再查；确认没漏录入后再看这里。");
   const iconCh = mode === "error" ? "⚠" : mode === "noperm" ? "🔒" : "◌";
   const actions = [];
   if (mode !== "error") {

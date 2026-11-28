@@ -92,6 +92,11 @@ pub const BOOK_EXT: &str = "fbk";
 /// 上次成功 `ANALYZE` 的时间（`YYYY-MM-DD HH:MM:SS`），用于「到点才跑」。
 /// 放在 `meta` 里跟着账套文件走，备份/恢复后不会重复跑。
 pub const META_LAST_ANALYZE: &str = "last_analyze_at";
+/// 上次自动备份时间（`YYYY-MM-DD HH:MM:SS`）。跟着账套文件走：备份/恢复到别的机器后
+/// 不会因为「本机没记录」而立刻重跑一次。
+pub const META_LAST_AUTO_BACKUP: &str = "last_auto_backup_at";
+/// 上次裁剪审计日志时间（同上）
+pub const META_LAST_AUDIT_TRIM: &str = "last_audit_trim_at";
 
 /// 数据库错误
 #[derive(Debug, thiserror::Error)]
@@ -139,16 +144,21 @@ impl AsConn for rusqlite::Transaction<'_> {
 
 /// 余额快照的进程内缓存（见 `balances::BalanceSnapshot::load_shared`）。
 ///
-/// 键里已经带了「本连接累计写行数」，所以不需要在写入时主动清理：
-/// 任何一次写入都会让旧键不再被命中，最坏情况只是多留了几份过期快照。
-/// 因此这里只需要一个上限，超出就整体清空——比维护 LRU 简单得多，
-/// 而且清空的代价只是下一批查询变回原速。
+/// 键里已经带了「内容代际号」，所以不需要在写入时主动清理：任何一次写入都会
+/// 让旧键不再被命中，最坏情况只是多留了几份过期快照。因此这里只需要一个上限，
+/// 超出就整体清空——比维护 LRU 简单得多，而且清空的代价只是下一批查询变回原速。
 ///
-/// 已知边界（刻意接受，别以为是漏洞）：缓存跟着 `Db` 走，**别的进程**写同一个
-/// 账套文件不会让本进程的缓存失效。桌面版独占账套文件；网页版每个请求
-/// `BookRegistry::open` 都新建一个 `Db`（新连接），缓存在请求结束时就丢了，
-/// 下一个请求自然是新数据。真要跨进程共享账套，得换成按文件 mtime 或
-/// `PRAGMA data_version` 做键——那时再改这里。
+/// ## 为什么可以跨连接共用
+///
+/// 桌面版一个进程一条连接，缓存天然属于它自己。网页版原来是**每请求新开一条
+/// 连接**，于是缓存随请求一起消失，等同一个报表页要重算 30 次快照——实测同一
+/// 负载 12.93ms/请求，共用连接后 1.04ms/请求（12.4 倍）。所以网页版改成按账套
+/// 共用一份 `SharedCache`，并自行决定什么时候扔掉。
+///
+/// 判「有没有别的人写过」靠 [`Db::foreign_gen`]：它不是本连接的写行数，而是
+/// **别的连接/进程改动过这个文件的次数**（`PRAGMA data_version` 的累计）。
+/// 这样「自己写」不必清缓存（自己写的键本来就变了），而「别人写」一定会让
+/// 旧快照全部作废——不会给用户看到上一次的口径。
 #[derive(Default)]
 pub(crate) struct SnapCache {
     map: std::collections::HashMap<String, std::sync::Arc<crate::balances::BalanceSnapshot>>,
@@ -158,17 +168,83 @@ pub(crate) struct SnapCache {
 /// 「来回切几个期间看数」的桌面端用法。
 const SNAP_CACHE_CAP: usize = 32;
 
+/// 可跨连接共用的缓存池（网页端按账套一份，见 `SnapCache` 的说明）。
+///
+/// 网页端每个请求新开一条连接，连接级的缓存随请求一起消失。要跨请求复用，
+/// 就必须有一个「进程级」的新鲜度判据，否则会读到上一次请求算出来的旧口径。
+///
+/// 判据用 `PRAGMA data_version`，但有个坑（实测确认，别凭印象改）：
+///
+/// - 它**是连接本地计数器**。刚打开的连接一律返回 2，不反映打开之前发生过什么。
+/// - 只有「一直开着」的连接才看得到别人提交带来的增量：别人每提交一次事务 +1，
+///   同一事务里写 5 行也只 +1。
+/// - 回滚不涨；自己写自己的连接不涨。
+///
+/// 所以这里专门养一条常驻的只读 `watch` 连接当单调计数器，`gen` 就是它当前的
+/// `data_version`。任何一次别的连接的提交都会让它变大 → 整池作废；本进程自己
+/// 走同一条 watch 连接之外的连接写入同样会被看到（那也是「别的连接」）。
+///
+/// 共用的是缓存而不是连接：每个请求照旧新开连接，只是取数前去池子里看看有没有
+/// 现成的，因此不需要给连接加锁，也不会把并发读写串行化。
+pub struct SharedCache {
+    /// 常驻只读连接，唯一的用途是读 `data_version` 当代际号。
+    watch: std::sync::Mutex<Connection>,
+    /// 上次刷新时 `watch.data_version` 的值。
+    gen: std::sync::Mutex<i64>,
+    snap: std::sync::Mutex<SnapCache>,
+    chart: std::sync::Mutex<Option<(i64, fincore::account::Chart)>>,
+}
+
+impl SharedCache {
+    /// 建缓存池。`watch` 应指向同一个账套文件，且只用于读代际号。
+    pub fn new(watch: Connection) -> DbResult<Self> {
+        schema::apply_pragmas(&watch)?;
+        let gen = data_version_of(&watch);
+        Ok(Self {
+            watch: std::sync::Mutex::new(watch),
+            gen: std::sync::Mutex::new(gen),
+            snap: Default::default(),
+            chart: Default::default(),
+        })
+    }
+
+    /// 当前的全局代际号（别的连接/进程每提交一次事务就 +1）。
+    ///
+    /// 读 `PRAGMA data_version` 是读连接头里的一个计数器，不碰数据页、不进 WAL，
+    /// 实测纳秒级，比一次真实查询便宜几个数量级，所以每次取缓存都比一次没关系。
+    fn current_gen(&self) -> i64 {
+        let w = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        data_version_of(&w)
+    }
+}
+
+/// 读一条连接的 `data_version`。失败按 0——缓存最多变旧一次，不影响数据。
+fn data_version_of(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
 /// 账套数据库连接
 pub struct Db {
     conn: Connection,
     path: PathBuf,
+    /// 本连接自己的缓存。桌面版用它；网页版把连接换成共用的那条之后，
+    /// 这份缓存就只有「本连接在上一次别人写入之后算出来的东西」，
+    /// 跨请求真正生效的是 [`Db::shared`] 里那一份。
     snap_cache: std::sync::Mutex<SnapCache>,
-    /// 科目表缓存：(本连接累计写行数, 科目表)。
+    /// 科目表缓存：(内容代际号, 科目表)。
     ///
     /// 科目表在一个请求里会被取几十次（每条分录补齐辅助核算、每次余额查询、
-    /// 每张报表），而它只在「改科目」时变。键同样用 `total_changes()`——
-    /// 任何科目增删改都会让它变大，缓存自然失效，不需要在任何写入口埋钩子。
+    /// 每张报表），而它只在「改科目」时变。代际号变了就重取，不需要在
+    /// 任何写入口埋钩子。
     chart_cache: std::sync::Mutex<Option<(i64, fincore::account::Chart)>>,
+    /// 跨连接共用的缓存池。`Some` 时优先用它（网页端按账套挂一份）；
+    /// `None` 时只用本连接自己的那份（桌面版、测试）。
+    ///
+    /// 注意这里共用的是**缓存**，不是连接：每个请求照旧新开一条连接，
+    /// 只是取数前去共用的池子里看看有没有现成的。所以不需要给连接加锁，
+    /// 也不会把并发读写串行化。
+    shared: Option<std::sync::Arc<SharedCache>>,
 }
 
 impl Db {
@@ -198,6 +274,7 @@ impl Db {
             path,
             snap_cache: Default::default(),
             chart_cache: Default::default(),
+            shared: None,
         })
     }
 
@@ -279,6 +356,7 @@ impl Db {
             path,
             snap_cache: Default::default(),
             chart_cache: Default::default(),
+            shared: None,
         };
         db.seed_builtin(opts, seed_admin)?;
         Ok(db)
@@ -309,6 +387,7 @@ impl Db {
             path: PathBuf::from(":memory:"),
             snap_cache: Default::default(),
             chart_cache: Default::default(),
+            shared: None,
         };
         db.seed_builtin(opts, seed_admin)?;
         Ok(db)
@@ -389,12 +468,46 @@ impl Db {
             rusqlite::TransactionBehavior::Immediate,
         )?)
     }
-    /// 取一份缓存的余额快照（键已含连接级写入计数，见 `BalanceSnapshot::cache_key`）
+    /// 挂上跨请求共用的缓存池（网页端按账套一份）。
+    ///
+    /// 挂上之后，快照/科目表缓存优先走池子，本连接那份退化成「池子缺席时的兜底」。
+    /// 每个请求照旧新开连接——共用的是缓存不是连接，所以不需要锁连接。
+    pub fn with_shared(mut self, shared: std::sync::Arc<SharedCache>) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    /// 共用的缓存池（没挂就是 `None`，桌面版和测试都是这种）
+    pub fn shared(&self) -> Option<&std::sync::Arc<SharedCache>> {
+        self.shared.as_ref()
+    }
+
+    /// 取一份缓存的余额快照（键见 `BalanceSnapshot::cache_key`）。
+    ///
+    /// 挂了共用池时：先比一次代际号，池子过期就整个清空，再从池子取。
+    /// 这样「别的请求写过」一定会被看见，不会把上一次的口径当成本次结果。
     pub(crate) fn snap_cache_get(
         &self,
         key: &str,
     ) -> Option<std::sync::Arc<crate::balances::BalanceSnapshot>> {
-        // 中毒锁不影响正确性：缓存只是加速，拿不到就重算
+        if let Some(sh) = self.shared.as_ref() {
+            let gen = sh.current_gen();
+            {
+                // 中毒锁不影响正确性：缓存只是加速，拿不到就重算
+                let mut g = sh.gen.lock().unwrap_or_else(|e| e.into_inner());
+                if *g != gen {
+                    *g = gen;
+                    sh.snap
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .map
+                        .clear();
+                    sh.chart.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+            }
+            let c = sh.snap.lock().unwrap_or_else(|e| e.into_inner());
+            return c.map.get(key).cloned();
+        }
         let c = self.snap_cache.lock().unwrap_or_else(|e| e.into_inner());
         c.map.get(key).cloned()
     }
@@ -404,6 +517,14 @@ impl Db {
         key: String,
         snap: std::sync::Arc<crate::balances::BalanceSnapshot>,
     ) {
+        if let Some(sh) = self.shared.as_ref() {
+            let mut c = sh.snap.lock().unwrap_or_else(|e| e.into_inner());
+            if c.map.len() >= SNAP_CACHE_CAP {
+                c.map.clear();
+            }
+            c.map.insert(key, snap);
+            return;
+        }
         let mut c = self.snap_cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.map.len() >= SNAP_CACHE_CAP {
             c.map.clear();
@@ -413,7 +534,14 @@ impl Db {
 
     /// 科目表缓存（见 `chart_cache` 字段的说明）
     pub(crate) fn chart_cache_get(&self) -> Option<fincore::account::Chart> {
-        let gen = self.conn.total_changes() as i64;
+        let gen = self.content_gen();
+        if let Some(sh) = self.shared.as_ref() {
+            let c = sh.chart.lock().unwrap_or_else(|e| e.into_inner());
+            return match c.as_ref() {
+                Some((g, ch)) if *g == gen => Some(ch.clone()),
+                _ => None,
+            };
+        }
         let c = self.chart_cache.lock().unwrap_or_else(|e| e.into_inner());
         match c.as_ref() {
             Some((g, ch)) if *g == gen => Some(ch.clone()),
@@ -422,9 +550,29 @@ impl Db {
     }
 
     pub(crate) fn chart_cache_put(&self, chart: &fincore::account::Chart) {
-        let gen = self.conn.total_changes() as i64;
+        let gen = self.content_gen();
+        if let Some(sh) = self.shared.as_ref() {
+            let mut c = sh.chart.lock().unwrap_or_else(|e| e.into_inner());
+            *c = Some((gen, chart.clone()));
+            return;
+        }
         let mut c = self.chart_cache.lock().unwrap_or_else(|e| e.into_inner());
         *c = Some((gen, chart.clone()));
+    }
+
+    /// 缓存用的「内容代际号」。
+    ///
+    /// 没挂共用池时等于本连接的累计写行数——本进程所有写入都走这条连接，
+    /// 写完再读自然拿到新值（桌面版的用法）。
+    ///
+    /// 挂了共用池时必须换成「全局」口径：`total_changes()` 只记本连接的写，
+    /// 而池子被所有请求共用，别的请求写了它是看不见的。此时用池子那条常驻
+    /// watch 连接的 `data_version`（见 [`SharedCache`] 的说明）。
+    fn content_gen(&self) -> i64 {
+        match self.shared.as_ref() {
+            Some(sh) => sh.current_gen(),
+            None => self.conn.total_changes() as i64,
+        }
     }
 
     #[inline]
@@ -514,20 +662,56 @@ impl Db {
     /// 自动备份：写入 `dir` 下以 `auto_` 开头、带时间戳的文件，
     /// 并只保留最近 `keep` 份（轮转删除最旧的），返回实际生成的文件路径。
     ///
-    /// 命名 `auto_YYYYMMDD_HHMMSSmmm.fbk`（毫秒级防止同一秒冲突），
-    /// 供 [`prune_auto_backups`] 识别。
+    /// 命名 `auto_YYYYMMDD_HHMMSSmmm.fbk`。用于**桌面端**——账套与备份都在同一个
+    /// 私有目录里，目录名本身就是账套身份，文件名不必再带一次。
+    /// Web 端请用 [`Db::backup_auto_for_book`]：那里的 `backups/` 是所有账套共享的。
     pub fn backup_auto<P: AsRef<Path>>(&self, dir: P, keep: usize) -> DbResult<PathBuf> {
-        let dir = dir.as_ref().to_path_buf();
-        let base = format!("auto_{}", chrono::Local::now().format("%Y%m%d_%H%M%S%3f"));
-        // 毫秒级时间戳极少冲突；万一冲突（时钟回拨等）则追加序号
-        let mut path = dir.join(format!("{base}.{BOOK_EXT}"));
-        let mut n = 1;
-        while path.exists() {
-            path = dir.join(format!("{base}_{n}.{BOOK_EXT}"));
-            n += 1;
+        self.backup_auto_named(dir.as_ref(), None, keep)
+    }
+
+    /// 自动备份（Web 端用）：文件名带账套 key，且轮转只删**这个账套**的旧备份。
+    ///
+    /// 命名 `auto_YYYYMMDD_HHMMSSmmm_{key}.fbk`。两个理由都不是洁癖：
+    /// ① `backups/` 是全局共享目录，界面按文件名认领账套（见
+    ///    [`backup_name_key`]），不带 key 的自动备份写进去之后**一条也列不出来**，
+    ///    等于白备份；② 轮转若不按 key 过滤，A 账套每备份一次就删掉 B 账套一份
+    ///    历史 —— 越活跃的账套，把别人删得越干净。
+    pub fn backup_auto_for_book<P: AsRef<Path>>(
+        &self,
+        dir: P,
+        key: &str,
+        keep: usize,
+    ) -> DbResult<PathBuf> {
+        self.backup_auto_named(dir.as_ref(), Some(key), keep)
+    }
+
+    fn backup_auto_named(&self, dir: &Path, key: Option<&str>, keep: usize) -> DbResult<PathBuf> {
+        std::fs::create_dir_all(dir).map_err(|e| FinError::io(e.to_string()))?;
+        // 毫秒级时间戳极少冲突；真撞上（时钟回拨、同一毫秒内连点）就等一毫秒重取，
+        // **不能**在名字末尾追加序号：那会把「auto_时间_key」的形状破坏掉，
+        // 界面就认不出这份备份属于谁了。
+        let mut path = None;
+        for _ in 0..50 {
+            let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f").to_string();
+            let stem = match key {
+                Some(k) => format!("auto_{stamp}_{k}"),
+                None => format!("auto_{stamp}"),
+            };
+            let p = dir.join(format!("{stem}.{BOOK_EXT}"));
+            if !p.exists() {
+                path = Some(p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        let Some(path) = path else {
+            return Err(FinError::state("自动备份命名冲突，请检查系统时间是否被回拨").into());
+        };
         self.backup(&path)?;
-        prune_auto_backups(&dir, keep)?;
+        match key {
+            Some(k) => prune_auto_backups_of(dir, k, keep)?,
+            None => prune_auto_backups(dir, keep)?,
+        }
         Ok(path)
     }
 
@@ -569,7 +753,15 @@ impl Db {
     /// 所以备份/恢复到另一台机器后不会重复跑。
     /// 解析不了的旧值一律当作「从没跑过」——统计本来就可能是空的，宁可多跑一次。
     pub fn analyze_is_due(&self, hours: i64) -> bool {
-        let Some(last) = self.meta_get(META_LAST_ANALYZE) else {
+        self.meta_is_due(META_LAST_ANALYZE, hours)
+    }
+
+    /// 「某个维护动作距上次跑了多久」的通用判定：时间戳记在 `meta[key]`。
+    ///
+    /// 读不到、或格式坏 → 一律当作**从没跑过**。这些动作都是幂等的维护动作
+    /// （刷新统计 / 备份 / 裁剪日志），多跑一次只是多花一点时间，少跑一次才是问题。
+    fn meta_is_due(&self, key: &str, hours: i64) -> bool {
+        let Some(last) = self.meta_get(key) else {
             return true;
         };
         let Ok(t) = chrono::NaiveDateTime::parse_from_str(&last, "%Y-%m-%d %H:%M:%S") else {
@@ -577,6 +769,60 @@ impl Db {
         };
         let elapsed = chrono::Local::now().naive_local().signed_duration_since(t);
         elapsed.num_hours() >= hours
+    }
+
+    /// 记录某个维护动作刚跑过（时间戳格式与 `meta_is_due` 配对，勿单独改）。
+    fn meta_mark_run(&self, key: &str) -> DbResult<()> {
+        self.meta_set(
+            key,
+            &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        )
+    }
+
+    /// 距上次**自动备份**是否已超过 `hours` 小时（或从未跑过）。
+    pub fn auto_backup_is_due(&self, hours: i64) -> bool {
+        self.meta_is_due(META_LAST_AUTO_BACKUP, hours)
+    }
+
+    /// 到点才做一次自动备份，返回新备份的路径（没到期返回 `None`）。
+    ///
+    /// 为什么要 Web 端定时备份：桌面版一直有「点一下就备份」的按钮，Web 端却只有
+    /// 手动入口 —— 而 Web 端恰恰是多人用、跑在服务器上、没人盯着的那个场景。
+    /// 备份文件与手工备份同目录（`backups/auto_*_{key}.fbk`），轮转只删**本账套**的
+    /// `auto_` 前缀文件，既不碰用户手工起的名字，也不删别的账套的备份。
+    pub fn auto_backup_if_due<P: AsRef<Path>>(
+        &self,
+        dir: P,
+        key: &str,
+        keep: usize,
+        hours: i64,
+    ) -> DbResult<Option<PathBuf>> {
+        if !self.auto_backup_is_due(hours) {
+            return Ok(None);
+        }
+        let path = self.backup_auto_for_book(dir, key, keep)?;
+        self.meta_mark_run(META_LAST_AUTO_BACKUP)?;
+        Ok(Some(path))
+    }
+
+    /// 距上次**裁剪审计日志**是否已超过 `hours` 小时（或从未跑过）。
+    pub fn audit_trim_is_due(&self, hours: i64) -> bool {
+        self.meta_is_due(META_LAST_AUDIT_TRIM, hours)
+    }
+
+    /// 到点才裁剪审计日志，返回删掉的条数（没到期返回 0）。
+    ///
+    /// `audit_trim` 早就写好了，但全仓一直没人调用 —— 也就是说审计日志只增不减。
+    /// 一个每天几百笔的小厂账套，跑两年就是几十万行，`recent_logs` 的分页和
+    /// 备份体积都会被它拖累。裁剪本身仍受 `audit_trim` 的「最少保留 200 条」
+    /// 与「裁剪动作写审计」两条约束。
+    pub fn audit_trim_if_due(&self, keep: i64, hours: i64) -> DbResult<usize> {
+        if !self.audit_trim_is_due(hours) {
+            return Ok(0);
+        }
+        let n = crate::security::audit_trim(self, keep)?;
+        self.meta_mark_run(META_LAST_AUDIT_TRIM)?;
+        Ok(n)
     }
 
     /// 到点才跑 `ANALYZE`，返回是否真的跑了。
@@ -590,10 +836,7 @@ impl Db {
             return Ok(false);
         }
         self.analyze()?;
-        self.meta_set(
-            META_LAST_ANALYZE,
-            &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        )?;
+        self.meta_mark_run(META_LAST_ANALYZE)?;
         Ok(true)
     }
 
@@ -752,11 +995,52 @@ pub fn options_json<T: serde::de::DeserializeOwned>(db: &Db, key: &str) -> Optio
     db.meta_json::<T>(key)
 }
 
+/// 从备份文件名解析出它属于哪个账套（`None` 代表认不出来）。
+///
+/// 认的两种形状，时间戳都是「8 位日期 + `_` + 6 或 9 位时间 + `_` + key」：
+/// - `<stamp>_<key>.fbk` —— 手工备份（见 Web 端 `create_backup`）；
+/// - `auto_<stamp>_<key>.fbk` —— 自动备份。
+///
+/// 唯一一处「解析文件名」的实现放在这里，Web 端的列表/恢复/删除三处都调它。
+/// 之所以不能图省事写成 `name.ends_with("_{key}.fbk")`：key 本身允许下划线，
+/// 那样 `alice_202610` 的备份会被 key=`202610` 的账套认领 —— 跨租户读数据。
+pub fn backup_name_key(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(&format!(".{BOOK_EXT}"))?;
+    let stem = stem.strip_prefix("auto_").unwrap_or(stem);
+    let bytes = stem.as_bytes();
+    if bytes.len() < 16 {
+        return None;
+    }
+    let digits = |s: &[u8]| s.iter().all(|b| b.is_ascii_digit());
+    if !(digits(&bytes[..8]) && bytes[8] == b'_') {
+        return None;
+    }
+    let rest = &stem[9..];
+    let pos = rest.find('_')?;
+    let time = &rest[..pos];
+    if !(time.len() == 6 || time.len() == 9) || !digits(time.as_bytes()) {
+        return None;
+    }
+    Some(&rest[pos + 1..])
+}
+
 /// 自动备份轮转：删除目录下 `auto_*.fbk` 中按修改时间排序最旧的，
 /// 只保留最近 `keep` 份。`keep == 0` 表示不清理任何文件。
 ///
 /// 只匹配 `auto_` 前缀的自动备份，绝不误删用户手工命名的备份。
 pub fn prune_auto_backups(dir: &Path, keep: usize) -> DbResult<()> {
+    prune_auto_by(dir, keep, |_| true)
+}
+
+/// 同上，但只轮转**属于 `key` 这个账套**的自动备份。
+///
+/// Web 端必须用这个：`backups/` 是所有账套共享的目录，按全局份数轮转会变成
+/// 「谁备份得勤，谁把别人删得干净」。
+pub fn prune_auto_backups_of(dir: &Path, key: &str, keep: usize) -> DbResult<()> {
+    prune_auto_by(dir, keep, |name| backup_name_key(name) == Some(key))
+}
+
+fn prune_auto_by<F: Fn(&str) -> bool>(dir: &Path, keep: usize, want: F) -> DbResult<()> {
     if keep == 0 {
         return Ok(());
     }
@@ -767,6 +1051,9 @@ pub fn prune_auto_backups(dir: &Path, keep: usize) -> DbResult<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with("auto_") || !name.ends_with(&format!(".{BOOK_EXT}")) {
+            continue;
+        }
+        if !want(&name) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -1031,6 +1318,19 @@ pub(crate) mod tests {
     /// 测试用账套：不内置管理员，用于「首次登录即管理员」流程测试
     pub(crate) fn mem_no_admin() -> Db {
         Db::in_memory_no_admin(&test_opts()).unwrap()
+    }
+
+    /// 测试用**文件**账套：跨连接共用缓存必须走真实文件。
+    /// 内存库是 `:memory:` 私有的，第二条连接根本看不到它。
+    pub(crate) fn filedb(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("finbook_shared_{name}.fbk"));
+        for e in ["fbk", "fbk-wal", "fbk-shm"] {
+            let _ = std::fs::remove_file(
+                std::env::temp_dir().join(format!("finbook_shared_{name}.{e}")),
+            );
+        }
+        let db = Db::create(&path, &test_opts()).unwrap();
+        (db, path)
     }
 
     /// 取号的**核心约定**：删单之后绝不能把已存在的号再发一次。
@@ -1521,6 +1821,171 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 备份文件名解析：手工备份与自动备份两种形状都要认，且不能跨账套串号。
+    ///
+    /// 回归背景：`backups/` 是所有账套共享的目录。曾用 `name.ends_with("_{key}.fbk")`
+    /// 判断归属，key 本身允许下划线，于是 key=`202610` 的账套能认领
+    /// `alice_202610` 的备份 —— 点「恢复」就把别人的账套装进自己名下。
+    #[test]
+    fn backup_name_key_parses_both_shapes_and_never_bleeds_across_books() {
+        assert_eq!(backup_name_key("20261022_120000_alice.fbk"), Some("alice"));
+        assert_eq!(
+            backup_name_key("20261022_120000123_alice.fbk"),
+            Some("alice"),
+            "毫秒级时间戳（v1.8.7 起）也必须认"
+        );
+        assert_eq!(
+            backup_name_key("auto_20261022_120000123_alice.fbk"),
+            Some("alice"),
+            "自动备份的 auto_ 前缀要能剥掉"
+        );
+        assert_eq!(
+            backup_name_key("auto_20261022_120000_alice_202610.fbk"),
+            Some("alice_202610"),
+            "带下划线的 key 必须整段返回"
+        );
+        // 形状不符一律不认（宁可少列一份，也不能张冠李戴）
+        assert_eq!(backup_name_key("not-a-backup.fbk"), None);
+        assert_eq!(
+            backup_name_key("2026102_120000_alice.fbk"),
+            None,
+            "日期必须 8 位"
+        );
+        assert_eq!(
+            backup_name_key("20261022_12000_alice.fbk"),
+            None,
+            "时间必须 6 或 9 位"
+        );
+        assert_eq!(backup_name_key("20261022_120000_alice.fbk2"), None);
+        assert_eq!(backup_name_key("20261022_120000.fbk"), None, "没有 key 段");
+    }
+
+    /// Web 端自动备份：文件名必须带账套 key，轮转只删本账套的旧份。
+    ///
+    /// 两个后果都不是理论上的：不带 key → 界面按文件名认领账套，这份备份
+    /// **一条也列不出来**（等于白备份）；轮转不按 key 过滤 → A 账套每备份一次
+    /// 就删掉 B 账套一份，越活跃的账套把别人删得越干净。
+    #[test]
+    fn backup_auto_for_book_names_include_key_and_prune_only_own_files() {
+        let db = mem();
+        let dir =
+            std::env::temp_dir().join(format!("finbook_test_backup_key_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 另一个账套的自动备份：它绝不能被本账套的轮转删掉
+        let other = dir.join("auto_20260101_000000alice_other.fbk");
+        std::fs::write(&other, b"other").unwrap();
+
+        let mut made = 0;
+        for _ in 0..4 {
+            let p = db.backup_auto_for_book(&dir, "alice", 2).unwrap();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            assert_eq!(
+                backup_name_key(&name),
+                Some("alice"),
+                "自动备份名必须能被界面认出属于 alice：{name}"
+            );
+            made += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(made, 4);
+
+        let own: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| backup_name_key(n) == Some("alice"))
+            .collect();
+        assert_eq!(own.len(), 2, "本账套只保留 2 份：{own:?}");
+        assert!(other.exists(), "别的账套的自动备份不能被本账套的轮转删掉");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 时间戳撞车时不能靠「追加序号」消解：那会破坏 `auto_时间_key` 的形状。
+    ///
+    /// 这里验证同一毫秒内连调两次也仍然产出两个**形状合法**的文件名
+    /// （内部会等到下一毫秒重取，而不是退化成 `auto_..._alice_1.fbk`）。
+    #[test]
+    fn backup_auto_for_book_keeps_name_shape_on_stamp_collision() {
+        let db = mem();
+        let dir = std::env::temp_dir().join(format!(
+            "finbook_test_backup_collide_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = db.backup_auto_for_book(&dir, "alice", 0).unwrap();
+        let b = db.backup_auto_for_book(&dir, "alice", 0).unwrap();
+        assert_ne!(a, b, "两次备份必须是两个文件");
+        for p in [&a, &b] {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            assert_eq!(
+                backup_name_key(&name),
+                Some("alice"),
+                "撞车后名字仍要能认出账套：{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 审计日志裁剪「到期才跑」：没到期必须一次都不跑，到期必须真的裁并打时间戳。
+    ///
+    /// 回归背景：`security::audit_trim` 早就写好了，但全仓零调用 —— 审计日志只增
+    /// 不减，一个日活几百笔的小厂账套跑两年就是几十万行，`recent_logs` 的分页和
+    /// 备份体积都被它拖累。这条测试确保它真的被接上了，而不是又写了个没人调的 API。
+    #[test]
+    fn audit_trim_if_due_respects_window_and_actually_trims() {
+        let db = mem();
+        for i in 0..600 {
+            db.log("u1", "测试", "灌数据", &format!("第 {i} 条"))
+                .unwrap();
+        }
+        let before = db.recent_logs(5000).unwrap().len();
+        assert_eq!(before, 600, "前置条件：应该正好 600 条");
+
+        // 第一次调用：从没跑过 → 必须真裁，且只留 300 条
+        let n = db.audit_trim_if_due(300, 24).unwrap();
+        assert_eq!(n, 300, "应删掉 300 条（600 - 300）");
+        let left = db.recent_logs(5000).unwrap().len();
+        assert!(
+            left <= 301,
+            "裁剪后应只剩 300 条左右（含裁剪自身写的审计），实际 {left}"
+        );
+        assert!(!db.audit_trim_is_due(24), "刚跑完不能立刻再跑");
+
+        // 同一个窗口内再调：不裁、返回 0
+        assert_eq!(db.audit_trim_if_due(300, 24).unwrap(), 0, "没到期不该再裁");
+    }
+
+    /// 自动备份「到期才跑」：第一次必有、同一窗口内第二次必须没有。
+    ///
+    /// 这条防的是「定时器每分钟都备份一次」——60s 的轮询循环里如果不判到期，
+    /// 一天就是 1440 份备份，`backups/` 会先把磁盘写满再被轮转删掉。
+    #[test]
+    fn auto_backup_if_due_runs_once_per_window() {
+        let db = mem();
+        let dir =
+            std::env::temp_dir().join(format!("finbook_test_auto_due_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = db.auto_backup_if_due(&dir, "alice", 3, 6).unwrap();
+        let p = first.expect("从没跑过，第一次必须备份");
+        assert!(p.exists(), "备份文件应该真的落在磁盘上：{}", p.display());
+        assert!(!db.auto_backup_is_due(6), "刚备份完不能立刻再备份");
+
+        let second = db.auto_backup_if_due(&dir, "alice", 3, 6).unwrap();
+        assert!(second.is_none(), "同一窗口内不该重复备份");
+
+        // 窗口设为 0 小时 → 立刻到期，必须再备份一次
+        let third = db.auto_backup_if_due(&dir, "alice", 3, 0).unwrap();
+        assert!(third.is_some(), "窗口为 0 时应立即再备份");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn clear_vouchers_clears_dangling_business_links() {
         let db = mem();
@@ -1643,5 +2108,97 @@ pub(crate) mod tests {
         // 显式再跑一次也不能出错；VACUUM 之后统计会过期，所以两者成对出现
         db.analyze().unwrap();
         db.vacuum_and_analyze().unwrap();
+    }
+
+    /// 造一张借贷各 100 的已记账凭证（直接写库，不走业务校验链）。
+    ///
+    /// 共用缓存的测试要的是「有没有重算」，不是「凭证能不能存」，
+    /// 走 `vouchers::save` 还得补齐辅助核算与数量，噪音大于收益。
+    fn seed_posted_voucher(db: &Db, no: i64) {
+        db.conn()
+            .execute(
+                "INSERT INTO voucher(period,date,word,no,status,prepared_by,memo)
+                 VALUES(202601,'2026-01-15','记',?1,'posted','张三','缓存测试')",
+                [no],
+            )
+            .unwrap();
+        let vid: i64 = db
+            .conn()
+            .query_row("SELECT id FROM voucher WHERE no=?1", [no], |r| r.get(0))
+            .unwrap();
+        for (line, code, d, c) in [(1, "1001", "100.00", "0"), (2, "1002", "0", "100.00")] {
+            db.conn()
+                .execute(
+                    "INSERT INTO voucher_entry(voucher_id,period,line,summary,account_code,debit,credit)
+                     VALUES(?1,202601,?2,'缓存测试',?3,?4,?5)",
+                    rusqlite::params![vid, line, code, d, c],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_cache_is_reused_across_connections_then_dropped_on_foreign_write() {
+        let (writer, path) = filedb("shared_hit");
+        seed_posted_voucher(&writer, 1);
+
+        // 请求 A：新连接 + 该账套的共用池 → 计算并写进池子
+        let watch = rusqlite::Connection::open(&path).unwrap();
+        let pool = std::sync::Arc::new(SharedCache::new(watch).unwrap());
+        let a = Db::open_no_migrate(&path)
+            .unwrap()
+            .with_shared(pool.clone());
+        let q = crate::balances::BalanceQuery::period(fincore::Period::new(2026, 1).unwrap());
+        let first = crate::balances::BalanceSnapshot::load_shared(&a, &q).unwrap();
+
+        // 请求 B：另一条新连接，同一个池 → 必须命中共用池里的同一个对象
+        let b = Db::open_no_migrate(&path)
+            .unwrap()
+            .with_shared(pool.clone());
+        let second = crate::balances::BalanceSnapshot::load_shared(&b, &q).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "同一账套、同一查询条件，第二个请求应直接命中缓存（不重算）"
+        );
+
+        // 请求 C 之前先让「别的连接」写一笔 → 池子必须整体作废
+        seed_posted_voucher(&writer, 2);
+        let c = Db::open_no_migrate(&path)
+            .unwrap()
+            .with_shared(pool.clone());
+        let third = crate::balances::BalanceSnapshot::load_shared(&c, &q).unwrap();
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &third),
+            "别的连接写入后必须重算，否则报表显示的仍是写入前的数字"
+        );
+        assert_ne!(
+            first.for_account("1001", None).end(),
+            third.for_account("1001", None).end(),
+            "重算后的余额应当反映出新凭证（这才是作废缓存的理由）"
+        );
+    }
+
+    #[test]
+    fn shared_cache_chart_also_follows_foreign_writes() {
+        let (writer, path) = filedb("shared_chart");
+        let watch = rusqlite::Connection::open(&path).unwrap();
+        let pool = std::sync::Arc::new(SharedCache::new(watch).unwrap());
+        let a = Db::open_no_migrate(&path)
+            .unwrap()
+            .with_shared(pool.clone());
+        let n1 = crate::accounts::list(&a).unwrap().len();
+
+        // 另一条连接新增一个科目
+        let mut a = fincore::Account::from_code("1491", "缓存测试专用").unwrap();
+        a.name = "缓存测试专用".to_string();
+        crate::accounts::insert(&writer, &a).unwrap();
+
+        let b = Db::open_no_migrate(&path).unwrap().with_shared(pool);
+        let n2 = crate::accounts::list(&b).unwrap().len();
+        assert_eq!(
+            n2,
+            n1 + 1,
+            "科目表缓存也必须跟着别人的写入失效，否则新科目在网页上不出现"
+        );
     }
 }

@@ -29,6 +29,17 @@ regex = "1"
 [dev-dependencies]
 criterion = "0.5"
 
+# 三个 bench 都要在这里登记：漏登记的会被 cargo 当成普通源码文件忽略，
+# `cargo bench --bench balances` 只会跑出 "running 0 tests" —— 于是谁也不知道
+# 性能有没有回归（v1.8.128 之前 balances/vouchers 两个就是这么沉默的）。
 [[bench]]
 name = "hot_reads"
+harness = false
+
+[[bench]]
+name = "balances"
+harness = false
+
+[[bench]]
+name = "vouchers"
 harness = false

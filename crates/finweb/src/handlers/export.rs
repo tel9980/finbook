@@ -95,17 +95,27 @@ pub(super) async fn get_workbench(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<findb::workbench::WbOut>, AppError> {
     user.require(Perm::Report)?;
-    let db = &user.db;
-    let cur = current_period(&state, &user);
     let n = q
         .get("periods")
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(12)
         .clamp(3, 24);
-    let mut out = findb::workbench::collect(db, &user.user, cur, n)?;
-    if user.can(Perm::FinReport) {
-        wb_report_domain(db, &user, cur, n, &mut out)?;
-    }
+    // 工作台是整套系统里最重的一屏：9 个业务域 + 12 期趋势，实测 500 往来 18ms、
+    // 5000 往来 185ms（`cargo bench -p findb --bench hot_reads`）。这类耗时是
+    // SQLite 在**同步**扫描，直接放在 `async fn` 里会占住一个 tokio worker：
+    // 4 核机器上只要 4 个人同时点首页，整个 Web 就没人接新请求了 —— 症状是
+    // 「有个人在跑报表，别人全都卡住」，而 CPU 看起来还没满。
+    // 所以搬进阻塞池，让 worker 只负责收发。
+    let out = tokio::task::spawn_blocking(move || -> Result<findb::workbench::WbOut, AppError> {
+        let cur = current_period(&state, &user);
+        let mut out = findb::workbench::collect(&user.db, &user.user, cur, n)?;
+        if user.can(Perm::FinReport) {
+            wb_report_domain(&user.db, &user, cur, n, &mut out)?;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("工作台查询失败：{e}")))??;
     Ok(Json(out))
 }
 
@@ -117,12 +127,26 @@ pub(super) async fn quick_search(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::Report)?;
+    // Ctrl+K 的关键字是 `LIKE '%kw%'`，用不上索引，账套大了要扫全表；
+    // 而它恰好是「边打字边触发」的交互，占用 worker 的代价最不划算。
+    let out = tokio::task::spawn_blocking(move || quick_search_rows(&state, &user, &q))
+        .await
+        .map_err(|e| AppError::Internal(format!("搜索失败：{e}")))??;
+    Ok(Json(out))
+}
+
+/// `quick_search` 的同步实体：搬进阻塞池之前的原样逻辑。
+fn quick_search_rows(
+    state: &Arc<WebState>,
+    user: &CurrentUser,
+    q: &HashMap<String, String>,
+) -> Result<serde_json::Value, AppError> {
     let kw = q.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
     if kw.is_empty() {
-        return Ok(Json(json!({ "rows": [] })));
+        return Ok(json!({ "rows": [] }));
     }
     let db = &user.db;
-    let cur = current_period(&state, &user);
+    let cur = current_period(state, user);
     let like = format!("%{kw}%");
     let mut rows: Vec<serde_json::Value> = Vec::new();
 
@@ -236,13 +260,99 @@ pub(super) async fn quick_search(
         }
     }
 
+    // 科目：Ctrl+K 原来只找单据和档案，会计想「跳到一个科目看明细账」只能先
+    // 在侧栏里翻 69 项。科目是账簿报表的入口，编码搜索比功能名更常用。
+    // 门槛与科目页一致（Report），但按数据范围过滤 —— 否则部门会计能从搜索框
+    // 里看到不属于自己的科目（列表页是过滤过的，这条路径不能比它更宽松）。
+    if let Ok(mut st) = db.conn().prepare(
+        "SELECT code, name FROM account
+         WHERE disabled = 0 AND (code LIKE ?1 OR name LIKE ?2)
+         ORDER BY code LIMIT 6",
+    ) {
+        if let Ok(iter) = st.query_map(rusqlite::params![like, like], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for row in iter.flatten() {
+                if !user.user.can_see_account(&row.0) {
+                    continue;
+                }
+                rows.push(json!({
+                    "kind": "account",
+                    "id": row.0,
+                    "label": format!("{} {}", row.0, row.1),
+                    "sub": "",
+                    "view": "ledger",
+                    "query": format!("account={}", row.0),
+                }));
+            }
+        }
+    }
+
+    // 发票：号码 / 代码 / 购销方名。查票是「打开发票页再翻页」最常见的替代，
+    // 而号码恰恰是最容易精确命中、最不该让人手工翻的东西。
+    if user.can(Perm::FinReport) {
+        if let Ok(mut st) = db.conn().prepare(
+            "SELECT id, number, seller, buyer, date FROM invoice
+             WHERE number LIKE ?1 OR code LIKE ?1 OR seller LIKE ?2 OR buyer LIKE ?2
+             ORDER BY date DESC, id DESC LIMIT 4",
+        ) {
+            if let Ok(iter) = st.query_map(rusqlite::params![like, like], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for row in iter.flatten() {
+                    let party = if row.2.is_empty() { &row.3 } else { &row.2 };
+                    rows.push(json!({
+                        "kind": "invoice",
+                        "id": row.0,
+                        "label": format!("{} {}", row.1, party),
+                        "sub": row.4,
+                        "view": "invoices",
+                    }));
+                }
+            }
+        }
+    }
+
+    // 固定资产：编码 / 名称（页面门槛账户维护，这里保持一致）
+    if user.can(Perm::AccountEdit) {
+        if let Ok(mut st) = db.conn().prepare(
+            "SELECT id, code, name FROM fixed_asset
+             WHERE code LIKE ?1 OR name LIKE ?2
+             ORDER BY code LIMIT 4",
+        ) {
+            if let Ok(iter) = st.query_map(rusqlite::params![like, like], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in iter.flatten() {
+                    rows.push(json!({
+                        "kind": "asset",
+                        "id": row.0,
+                        "label": format!("{} {}", row.1, row.2),
+                        "sub": "",
+                        "view": "assets",
+                    }));
+                }
+            }
+        }
+    }
+
     // 我的报销（数据范围与列表页一致）
     let mut mine = 0;
     for c in findb::business::claim_list(db, cur, None)? {
         if mine >= 3 {
             break;
         }
-        if !claim_visible(&user, &c) {
+        if !claim_visible(user, &c) {
             continue;
         }
         if c.no.contains(&kw) || c.reason.contains(&kw) {
@@ -257,7 +367,7 @@ pub(super) async fn quick_search(
         }
     }
 
-    Ok(Json(json!({ "rows": rows })))
+    Ok(json!({ "rows": rows }))
 }
 
 /// 管理员「账目总览」：只读视角的账目全貌（仅系统管理员可访问）

@@ -3042,28 +3042,9 @@ fn backup_stamp() -> String {
 }
 
 fn backup_belongs_to(name: &str, key: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".fbk") else {
-        return false;
-    };
-    let stem = stem.strip_prefix("auto_").unwrap_or(stem);
-    // 固定前缀：8 位日期 + '_' + 6 或 9 位时间 + '_' + key。
-    let bytes = stem.as_bytes();
-    if bytes.len() < 16 {
-        return false;
-    }
-    let digits = |s: &[u8]| s.iter().all(|b| b.is_ascii_digit());
-    if !(digits(&bytes[..8]) && bytes[8] == b'_') {
-        return false;
-    }
-    let rest = &stem[9..];
-    let Some(pos) = rest.find('_') else {
-        return false;
-    };
-    let time = &rest[..pos];
-    if !(time.len() == 6 || time.len() == 9) || !digits(time.as_bytes()) {
-        return false;
-    }
-    &rest[pos + 1..] == key
+    // 解析实现放在 findb：Web 端的列表、恢复、删除、注销账套四处都用同一条规则，
+    // 单独抄一份迟早漂移（这里漂移的后果是跨租户读到别人的账套）。
+    findb::backup_name_key(name) == Some(key)
 }
 
 /// `?kind=` 查询串。

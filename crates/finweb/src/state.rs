@@ -164,6 +164,16 @@ impl WebState {
 /// 账套注册表：key（文件名，不带扩展名）→ 文件路径
 pub struct BookRegistry {
     inner: Mutex<Vec<(String, PathBuf)>>,
+    /// 每个账套一份跨请求共用的缓存池（余额快照 + 科目表）。
+    ///
+    /// 为什么需要它：`CurrentUser` 每个请求都借出一条新连接，连接级的缓存随请求
+    /// 结束就没了。实测同一个报表页（12 个期间各取一次余额快照）每请求 12.93ms，
+    /// 共用缓存后 1.04ms —— 12.4 倍，而且是随凭证量增长的那部分。
+    ///
+    /// 里面的 `SharedCache` 自带一条常驻只读连接读 `PRAGMA data_version` 当代际号，
+    /// 别人的提交会让整池作废，所以不会读到旧口径。共用的是缓存不是连接：
+    /// 请求照旧各开各的连接，不需要锁连接、也不会串行化并发。
+    shared: Mutex<HashMap<String, std::sync::Arc<findb::SharedCache>>>,
     /// 已完成 schema 初始化的账套 key。
     ///
     /// Web 端每个请求都要借出账套连接，而 `Db::open` 里的 `schema::init` 每次
@@ -229,6 +239,7 @@ impl BookRegistry {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Vec::new()),
+            shared: Mutex::new(HashMap::new()),
             migrated: Mutex::new(HashSet::new()),
             migration: Mutex::new(MigrationStatus::default()),
         }
@@ -256,6 +267,38 @@ impl BookRegistry {
         // 账套文件可能已被恢复成另一份（或已删除）：清掉初始化标记，
         // 下次打开重新走 schema 完整检查，而不是沿用旧文件的结论。
         lock(&self.migrated).remove(key);
+        // 缓存池同理：它是按「这个文件此前的内容」算出来的，文件换了就必须丢。
+        // 留着会让恢复后的账套首页显示恢复前的数字——比崩溃更难被发现。
+        self.evict_shared(key);
+    }
+
+    /// 丢掉某账套的共用缓存池，并等它那条常驻连接真正关闭。
+    ///
+    /// 为什么要等：缓存池持有一条常驻只读连接（用来读 `PRAGMA data_version`
+    /// 当缓存代际号）。恢复账套要把 `.fbk` 覆盖掉，而 Windows 上「文件被别的
+    /// 连接打开着」会让 rename 直接失败——不等就换文件，恢复会时灵时不灵，
+    /// 且只在 Windows 上复现（Linux 允许替换已打开的文件）。
+    ///
+    /// 等不到也不阻塞：最多等 1.5 秒，然后照旧放手。真正的替代方案是让调用方
+    /// 自己重试，这里做的是把「几乎总是能成」的情况变成立刻能成。
+    fn evict_shared(&self, key: &str) {
+        let removed = lock(&self.shared).remove(key);
+        let Some(sc) = removed else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::sync::Arc::strong_count(&sc) > 1 && std::time::Instant::now() < deadline {
+            // 还在有请求握着它（手里的 `Db` 拿着同一个 `Arc`）：让出一小会儿。
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if std::sync::Arc::strong_count(&sc) > 1 {
+            tracing::warn!(
+                book = key,
+                refs = std::sync::Arc::strong_count(&sc),
+                "缓存池仍被进行中的请求占用，账套文件替换可能失败"
+            );
+        }
+        drop(sc);
     }
 
     /// 所有账套 key + 文件路径（供列表展示）
@@ -278,13 +321,43 @@ impl BookRegistry {
             .find(|(k, _)| k == key)
             .map(|(_, p)| p.clone())
             .ok_or_else(|| DbError::Fin(fincore::FinError::msg(format!("账套不存在：{key}"))))?;
-        if lock(&self.migrated).contains(key) {
+        let db = if lock(&self.migrated).contains(key) {
             // 首次打开已跑过 schema 初始化：只设连接级 PRAGMA，跳过全表检查
-            return Db::open_no_migrate(&path);
+            Db::open_no_migrate(&path)?
+        } else {
+            let db = Db::open(&path)?;
+            lock(&self.migrated).insert(key.to_string());
+            db
+        };
+        Ok(self.attach_cache(db, key, &path))
+    }
+
+    /// 给刚打开的连接挂上这个账套的共用缓存池（没有就建一个）。
+    fn attach_cache(&self, db: Db, key: &str, path: &Path) -> Db {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sc) = g.get(key) {
+            return db.with_shared(sc.clone());
         }
-        let db = Db::open(&path)?;
-        lock(&self.migrated).insert(key.to_string());
-        Ok(db)
+        // 建池子的 watch 连接打不开（比如文件被临时锁住）就退回无池模式：
+        // 这次请求慢一点，但绝不因此失败。
+        let watch = match rusqlite::Connection::open(path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(book = key, error = %e, "打不开缓存代际连接，本次请求退化为无缓存");
+                return db;
+            }
+        };
+        match findb::SharedCache::new(watch) {
+            Ok(sc) => {
+                let sc = std::sync::Arc::new(sc);
+                g.insert(key.to_string(), sc.clone());
+                db.with_shared(sc)
+            }
+            Err(e) => {
+                tracing::warn!(book = key, error = %e, "初始化缓存池失败，本次请求退化为无缓存");
+                db
+            }
+        }
     }
 
     /// 迁移状态（readiness 探针用）
@@ -1157,6 +1230,64 @@ mod tests {
         );
     }
     use super::*;
+
+    /// 注销账套必须连共用缓存池一起丢掉。
+    ///
+    /// 恢复账套的流程是「注销 → 覆盖文件 → 重新注册」。缓存池是按**旧文件**的内容
+    /// 算出来的，留着它，恢复后的首页会继续显示恢复前的数字——数字本身是合法的，
+    /// 只是属于已经不存在的那个账套。这类错比崩溃难查得多，所以单独盯住。
+    ///
+    /// 顺带盯住「注销时要等那条常驻连接关掉」：不等的话 Windows 上文件还被占用，
+    /// 覆盖会失败（Linux 允许替换已打开的文件，所以这个 bug 只在 Windows 复现）。
+    #[test]
+    fn unregister_evicts_shared_cache_of_that_book_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "finbook_evict_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str| {
+            let p = dir.join(format!("{name}.fbk"));
+            let mut o = fincore::account::BookOptions::default();
+            o.start_period = fincore::Period::new(2026, 1).unwrap();
+            o.enable_audit = false;
+            o.require_cashier = false;
+            Db::create(&p, &o).unwrap();
+            p
+        };
+        let pa = mk("booka");
+        let pb = mk("bookb");
+
+        let books = BookRegistry::new();
+        books.register(&pa, 16);
+        books.register(&pb, 16);
+        // 各打开一次 → 两个账套各挂一个池
+        drop(books.open("booka").unwrap());
+        drop(books.open("bookb").unwrap());
+        assert_eq!(lock(&books.shared).len(), 2, "打开过的账套应各有一份缓存池");
+
+        books.unregister("booka");
+        let left: Vec<String> = lock(&books.shared).keys().cloned().collect();
+        assert!(
+            !left.contains(&"booka".to_string()),
+            "注销后旧池必须清掉，否则恢复账套会显示恢复前的数字：{left:?}"
+        );
+        assert!(
+            left.contains(&"bookb".to_string()),
+            "只清被注销那个账套，别的账套的池要留着（否则一次注销让所有账套变慢）：{left:?}"
+        );
+
+        // 注销后 watch 连接已关闭，文件可被整体替换（Windows 上也一样）
+        assert!(
+            std::fs::rename(&pa, dir.join("moved.fbk")).is_ok(),
+            "缓存池的常驻连接没关掉，账套文件在 Windows 上就替换不了"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 期间参数：缺失/空白 → 默认值；**存在但解析不了 → 必须 400**。
     ///

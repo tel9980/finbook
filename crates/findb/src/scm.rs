@@ -21,6 +21,21 @@ pub fn status_from<T: serde::de::DeserializeOwned>(stored: &str) -> Option<T> {
     serde_json::from_str(&quoted).ok()
 }
 
+/// 把某个状态枚举写成**无引号文本**（库里的历史格式，读回走 `status_from`）。
+///
+/// 早期一律写 `serde_json::to_value(x)?.as_str().unwrap()`：对这些 `enum` 当然成立，
+/// 但哪天有人把字段改成结构体或数字，`.unwrap()` 就 panic 成 500——而这条路径每个
+/// 订单保存、每次状态流转都会走。改成返回一个说得清的错误，代价是多一次 `match`。
+pub fn status_str<T: serde::Serialize>(v: T) -> DbResult<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(FinError::state(format!(
+            "状态值应为字符串，实际序列化成 {other}（内部编码异常，请报告）"
+        ))
+        .into()),
+    }
+}
+
 // ===========================================================================
 // 采购订单
 // ===========================================================================
@@ -212,7 +227,7 @@ pub fn po_set_status(db: &Db, id: i64, to: PoStatus) -> DbResult<()> {
     }
     let n = db.conn().execute(
         "UPDATE purchase_order SET status=?2 WHERE id=?1 AND status=?3",
-        rusqlite::params![id, serde_json::to_value(to)?.as_str().unwrap(), from],
+        rusqlite::params![id, status_str(to)?, from],
     )?;
     if n == 0 {
         return Err(FinError::state("采购订单状态已被他人变更，请刷新后重试").into());
@@ -440,7 +455,7 @@ pub fn po_save(db: &Db, po: &mut PurchaseOrder) -> DbResult<i64> {
                 po.date,
                 po.supplier_code,
                 po.supplier_name,
-                serde_json::to_value(po.status)?.as_str().unwrap(),
+                status_str(po.status)?,
                 crate::money_param(po.total_amount),
                 crate::money_param(po.total_tax),
                 po.prepared_by,
@@ -461,7 +476,7 @@ pub fn po_save(db: &Db, po: &mut PurchaseOrder) -> DbResult<i64> {
                 po.date,
                 po.supplier_code,
                 po.supplier_name,
-                serde_json::to_value(po.status)?.as_str().unwrap(),
+                status_str(po.status)?,
                 crate::money_param(po.total_amount),
                 crate::money_param(po.total_tax),
                 po.prepared_by,
@@ -520,26 +535,23 @@ pub fn po_list(db: &Db, period: Period, status: Option<PoStatus>) -> DbResult<Ve
 
     let mut stmt = db.conn().prepare(&sql)?;
     let rows = if let Some(s) = status {
-        stmt.query_map(
-            rusqlite::params![period.ymm(), serde_json::to_value(s)?.as_str().unwrap()],
-            |r| {
-                Ok(PurchaseOrder {
-                    id: r.get(0)?,
-                    period: Period::from_ymm(r.get(1)?),
-                    no: r.get(2)?,
-                    date: r.get(3)?,
-                    supplier_code: r.get(4)?,
-                    supplier_name: r.get(5)?,
-                    status: status_from(&r.get::<_, String>(6)?).unwrap_or(PoStatus::Draft),
-                    total_amount: Money::parse_or_zero(&r.get::<_, String>(7)?),
-                    total_tax: Money::parse_or_zero(&r.get::<_, String>(8)?),
-                    received_amount: Money::ZERO,
-                    prepared_by: r.get(9)?,
-                    memo: r.get(10)?,
-                    lines: Vec::new(),
-                })
-            },
-        )?
+        stmt.query_map(rusqlite::params![period.ymm(), status_str(s)?], |r| {
+            Ok(PurchaseOrder {
+                id: r.get(0)?,
+                period: Period::from_ymm(r.get(1)?),
+                no: r.get(2)?,
+                date: r.get(3)?,
+                supplier_code: r.get(4)?,
+                supplier_name: r.get(5)?,
+                status: status_from(&r.get::<_, String>(6)?).unwrap_or(PoStatus::Draft),
+                total_amount: Money::parse_or_zero(&r.get::<_, String>(7)?),
+                total_tax: Money::parse_or_zero(&r.get::<_, String>(8)?),
+                received_amount: Money::ZERO,
+                prepared_by: r.get(9)?,
+                memo: r.get(10)?,
+                lines: Vec::new(),
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?
     } else {
         stmt.query_map([period.ymm()], |r| {
@@ -1017,7 +1029,7 @@ pub fn so_save(db: &Db, so: &mut SalesOrder) -> DbResult<i64> {
                 so.date,
                 so.customer_code,
                 so.customer_name,
-                serde_json::to_value(so.status)?.as_str().unwrap(),
+                status_str(so.status)?,
                 crate::money_param(so.total_amount),
                 crate::money_param(so.total_tax),
                 so.prepared_by,
@@ -1038,7 +1050,7 @@ pub fn so_save(db: &Db, so: &mut SalesOrder) -> DbResult<i64> {
                 so.date,
                 so.customer_code,
                 so.customer_name,
-                serde_json::to_value(so.status)?.as_str().unwrap(),
+                status_str(so.status)?,
                 crate::money_param(so.total_amount),
                 crate::money_param(so.total_tax),
                 so.prepared_by,
@@ -1097,26 +1109,23 @@ pub fn so_list(db: &Db, period: Period, status: Option<SoStatus>) -> DbResult<Ve
 
     let mut stmt = db.conn().prepare(&sql)?;
     let rows = if let Some(s) = status {
-        stmt.query_map(
-            rusqlite::params![period.ymm(), serde_json::to_value(s)?.as_str().unwrap()],
-            |r| {
-                Ok(SalesOrder {
-                    id: r.get(0)?,
-                    period: Period::from_ymm(r.get(1)?),
-                    no: r.get(2)?,
-                    date: r.get(3)?,
-                    customer_code: r.get(4)?,
-                    customer_name: r.get(5)?,
-                    status: status_from(&r.get::<_, String>(6)?).unwrap_or(SoStatus::Draft),
-                    total_amount: Money::parse_or_zero(&r.get::<_, String>(7)?),
-                    total_tax: Money::parse_or_zero(&r.get::<_, String>(8)?),
-                    shipped_amount: Money::ZERO,
-                    prepared_by: r.get(9)?,
-                    memo: r.get(10)?,
-                    lines: Vec::new(),
-                })
-            },
-        )?
+        stmt.query_map(rusqlite::params![period.ymm(), status_str(s)?], |r| {
+            Ok(SalesOrder {
+                id: r.get(0)?,
+                period: Period::from_ymm(r.get(1)?),
+                no: r.get(2)?,
+                date: r.get(3)?,
+                customer_code: r.get(4)?,
+                customer_name: r.get(5)?,
+                status: status_from(&r.get::<_, String>(6)?).unwrap_or(SoStatus::Draft),
+                total_amount: Money::parse_or_zero(&r.get::<_, String>(7)?),
+                total_tax: Money::parse_or_zero(&r.get::<_, String>(8)?),
+                shipped_amount: Money::ZERO,
+                prepared_by: r.get(9)?,
+                memo: r.get(10)?,
+                lines: Vec::new(),
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?
     } else {
         stmt.query_map([period.ymm()], |r| {
@@ -1455,7 +1464,7 @@ pub fn so_set_status(db: &Db, id: i64, to: SoStatus) -> DbResult<()> {
     }
     let n = db.conn().execute(
         "UPDATE sales_order SET status=?2 WHERE id=?1 AND status=?3",
-        rusqlite::params![id, serde_json::to_value(to)?.as_str().unwrap(), from],
+        rusqlite::params![id, status_str(to)?, from],
     )?;
     if n == 0 {
         return Err(FinError::state("销售订单状态已被他人变更，请刷新后重试").into());
@@ -1493,11 +1502,7 @@ pub fn so_progress_update(db: &Db, id: i64) -> DbResult<()> {
         // 报错只会把一次正常操作变成 500。
         db.conn().execute(
             "UPDATE sales_order SET status=?2 WHERE id=?1 AND status=?3",
-            rusqlite::params![
-                id,
-                serde_json::to_value(to)?.as_str().unwrap(),
-                serde_json::to_value(so.status)?.as_str().unwrap()
-            ],
+            rusqlite::params![id, status_str(to)?, status_str(so.status)?],
         )?;
     }
     Ok(())
@@ -3238,5 +3243,31 @@ mod prod_tests {
         let list = prod_list(&db, p, None).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].no, order.no);
+    }
+
+    /// 状态写成无引号文本、且读回来能原样还原（`status_str` 与 `status_from` 的契约）。
+    ///
+    /// 反面：`serde_json::to_value(..).as_str().unwrap()` 在字段换成非字符串时 panic，
+    /// 而这条路径每个订单保存、每次状态流转都会走。现在非字符串返回可读错误而不是 500。
+    #[test]
+    fn status_str_roundtrips_and_rejects_non_string() {
+        for st in [
+            PoStatus::Draft,
+            PoStatus::Confirmed,
+            PoStatus::PartialIn,
+            PoStatus::Completed,
+            PoStatus::Cancelled,
+        ] {
+            let raw = status_str(st).unwrap();
+            assert!(!raw.starts_with('"'), "库里的历史格式是无引号文本：{raw}");
+            let back: Option<PoStatus> = status_from(&raw);
+            assert_eq!(back, Some(st), "写进去再读回来必须是同一个状态：{raw}");
+        }
+        // 数字/结构体不应再 panic，而应报出说得清的错误
+        let err = status_str(123).unwrap_err().to_string();
+        assert!(
+            err.contains("状态值应为字符串") && err.contains("123"),
+            "非字符串状态应给出可读错误，实际：{err}"
+        );
     }
 }

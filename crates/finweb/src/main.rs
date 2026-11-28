@@ -183,6 +183,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 error!(book = %key, error = %e, "ANALYZE 失败（只影响优化器选索引，不影响数据）");
                             }
                         }
+                        // 自动备份 + 审计裁剪：同样「到期才跑」，各按自己的节奏。
+                        //
+                        // 备份是最容易「以为有、其实没有」的一项：桌面版一直有按钮，
+                        // Web 端此前只有手动入口 —— 而 Web 端恰恰是没人盯着的那一个。
+                        match db.auto_backup_if_due(
+                            st.books_dir.join("backups"),
+                            &key,
+                            AUTO_BACKUP_KEEP,
+                            AUTO_BACKUP_EVERY_HOURS,
+                        ) {
+                            Ok(Some(p)) => {
+                                info!(book = %key, file = %p.display(), "已自动备份账套")
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                error!(book = %key, error = %e, "自动备份失败，请尽快手动备份")
+                            }
+                        }
+                        match db.audit_trim_if_due(AUDIT_KEEP, AUDIT_TRIM_EVERY_HOURS) {
+                            Ok(0) => {}
+                            Ok(n) => info!(book = %key, removed = n, "已裁剪审计日志"),
+                            Err(e) => {
+                                error!(book = %key, error = %e, "审计日志裁剪失败（不影响记账）")
+                            }
+                        }
                     }
                 }
             }
@@ -246,6 +271,21 @@ async fn shutdown_signal() {
 /// 都能被及时跟上」的折中；单次 `ANALYZE` 对中等账套是几十毫秒级，
 /// 在 60s 轮询里跑一次完全不影响服务。
 const ANALYZE_EVERY_HOURS: i64 = 24 * 7;
+
+/// 自动备份间隔（6 小时）与保留份数（14 份 ≈ 最近三天半到一周）。
+///
+/// 备份太勤，小账套的 `backups/` 会堆一堆几乎一样的文件；太懒，出事时丢掉的是
+/// 一整天。6 小时是「一天最多丢半天账」与「磁盘不浪费」之间的折中，份数按天算
+/// 够覆盖一个工作周。
+const AUTO_BACKUP_EVERY_HOURS: i64 = 6;
+const AUTO_BACKUP_KEEP: usize = 14;
+
+/// 审计日志裁剪：每天判一次，保留最近 5000 条。
+///
+/// 5000 条按小厂日活几百笔算约合数月，既够事后追查，又不会让 `recent_logs`
+/// 分页和备份体积无限膨胀（`audit_trim` 内部还有「最少保留 200 条」的下限）。
+const AUDIT_TRIM_EVERY_HOURS: i64 = 24;
+const AUDIT_KEEP: i64 = 5000;
 
 /// 默认工作期间：当前月份（ymm）
 fn default_period() -> i32 {

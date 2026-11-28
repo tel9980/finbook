@@ -126,16 +126,33 @@ pub fn domain_active(db: &Db) -> DbResult<Vec<String>> {
     let mut out = Vec::new();
     for (domain, tables) in DOMAIN_TABLES {
         for t in *tables {
-            let sql = format!("SELECT COUNT(*) FROM \"{t}\" LIMIT 1");
-            if let Ok(n) = db.conn().query_row(&sql, [], |r| r.get::<_, i64>(0)) {
-                if n > 0 {
-                    out.push((*domain).to_string());
-                    break;
-                }
+            if table_has_any_row(db, t) {
+                out.push((*domain).to_string());
+                break;
             }
         }
     }
     Ok(out)
+}
+
+/// 表里有没有至少一行（表不存在 / 读不动一律当「没有」）。
+///
+/// 判「有没有」不能用 `SELECT COUNT(*) FROM t LIMIT 1`：`LIMIT` 限制的是
+/// **返回行数**，不是扫描行数——`COUNT(*)` 永远要聚合完整张表，`LIMIT 1`
+/// 对它是句废话。工作台每请求会判 11 张表，一张十万行的 `stock_move`
+/// 就白扫十万行；改成 `SELECT 1 ... LIMIT 1` 之后，有数据立刻命中第一行返回。
+fn table_has_any_row(db: &Db, table: &str) -> bool {
+    db.conn()
+        .query_row(&any_row_sql(table), [], |_| Ok(()))
+        .is_ok()
+}
+
+/// 「有没有至少一行」的探测语句。
+///
+/// 单独拎出来是为了能被测试直接断言：这段 SQL 的**形状**就是性能本身，
+/// 写成 `COUNT(*)` 语法上照样对、结果也一样，只有扫描量差了几个数量级。
+fn any_row_sql(table: &str) -> String {
+    format!("SELECT 1 FROM \"{table}\" LIMIT 1")
 }
 
 fn card(domain: &str, key: &str, label: &str, value: String, unit: &str) -> WbCard {
@@ -1437,6 +1454,41 @@ mod tests {
             vec!["销售"],
             "WbOut.active 应与 domain_active 一致"
         );
+    }
+
+    /// 探测「这张表用过没有」必须是「取一行就停」，不能是 `COUNT(*)`。
+    ///
+    /// `LIMIT` 限制的是**返回行数**、不是扫描行数，`SELECT COUNT(*) ... LIMIT 1`
+    /// 每次都要把整张表数完才回一行 —— 工作台每请求判 11 张表，一张十万行的
+    /// `stock_move` 就是十万次白扫，而这段代码在上线时看起来「已经加了 LIMIT」。
+    /// 结果正确性测不出来（两种写法返回值一样），所以直接断言 SQL 形状。
+    #[test]
+    fn domain_probe_takes_one_row_instead_of_counting_all() {
+        let sql = any_row_sql("stock_move");
+        assert!(
+            !sql.to_lowercase().contains("count("),
+            "探测语句不能是 COUNT(*)：{sql}"
+        );
+        assert!(
+            sql.ends_with("LIMIT 1"),
+            "必须带 LIMIT 1 才能取到一行就停：{sql}"
+        );
+
+        // 语义仍然要对：有数据 true，没数据 false，表不存在也不能炸
+        let db = mem();
+        assert!(
+            !table_has_any_row(&db, "no_such_table"),
+            "表不存在应判「没有」"
+        );
+        assert!(!table_has_any_row(&db, "stock_move"), "空表应判「没有」");
+        db.conn()
+            .execute(
+                "INSERT INTO stock_move (period, biz_date, kind, item, warehouse, qty)
+                 VALUES (202601, '2026-01-05', 'purchase', '1001', '01', '10.00')",
+                [],
+            )
+            .unwrap();
+        assert!(table_has_any_row(&db, "stock_move"), "有一条就该判「有」");
     }
 
     /// 逾期应收要在工作台「本月该干的事」里冒出来，老板一打开就知道谁欠着没还。

@@ -18,6 +18,37 @@ fn m(s: &str) -> Money {
     Money::parse_or_zero(s)
 }
 
+/// 读一个**必填**日期列：解析不出来就报错，不再静默退回 1970-01-01。
+///
+/// 早期这里一律 `.unwrap_or_else(|_| from_ymd_opt(1970,1,1))`：库里的日期串只要有一个
+/// 字符不对（手工改库、老版本写入的怪格式、导入残留），整行会显示成 1970 年而不报错。
+/// 对账时最怕这种：账面上多出一笔「1970-01-01 的票据」，看着像数据错乱，其实原始串
+/// 早就坏了，还被盖住了。现在把坏值连同表/列一起抛出来，让人能直接定位要修哪一行。
+/// 读一个**可空**日期列：None 照旧是 None，但「有值却解析不出来」同样报错。
+///
+/// 与 `req_date` 同一动机：可空字段原本用 `.ok()` 把坏值吞成 `None`，界面看起来
+/// 只是「这笔还没结清」，实际库里存着一个坏日期，等到要结清时才莫名奇奇怪怪。
+fn opt_date_req(
+    table: &str,
+    col: &str,
+    raw: Option<String>,
+) -> rusqlite::Result<Option<NaiveDate>> {
+    raw.as_deref().map(|s| req_date(table, col, s)).transpose()
+}
+
+fn req_date(table: &str, col: &str, raw: &str) -> rusqlite::Result<NaiveDate> {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|e| {
+        let msg = format!(
+            "{table}.{col} 的日期「{raw}」无法识别（应为 YYYY-MM-DD）：{e}。请先修正这条记录再使用该模块。"
+        );
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })
+}
+
 /// 资金账户分录腿的辅助核算：1002 系银行账户挂 `bank=<bank_code>`，其余（现金等）不挂。
 ///
 /// `bank` 可为具体银行编码（如 "B01""B02""B03"）、微信（“WECHAT”）、
@@ -146,18 +177,16 @@ fn map_bill(r: &rusqlite::Row) -> rusqlite::Result<Bill> {
         kind: r.get(1)?,
         no: r.get(2)?,
         period: Period::from_ymm(r.get(6)?),
-        issue_date: NaiveDate::parse_from_str(&issue, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
-        due_date: NaiveDate::parse_from_str(&due, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+        issue_date: req_date("bill", "issue_date", &issue)?,
+        due_date: req_date("bill", "due_date", &due)?,
         counterpart: r.get(7)?,
         bank: r.get(8)?,
         amount: m(&r.get::<_, String>(9)?),
         status: r.get(5)?,
-        handled_date: handled.map(|s| {
-            NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-                .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-        }),
+        handled_date: handled
+            .as_deref()
+            .map(|s| req_date("bill", "handled_date", s))
+            .transpose()?,
         memo: r.get(11)?,
         created_by: r.get(12)?,
         created_at: r.get(13)?,
@@ -469,19 +498,15 @@ fn map_loan(r: &rusqlite::Row) -> rusqlite::Result<Loan> {
         bank: r.get(3)?,
         principal: m(&r.get::<_, String>(4)?),
         rate_pct: m(&r.get::<_, String>(8)?),
-        start_date: NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
-        end_date: NaiveDate::parse_from_str(&e, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+        start_date: req_date("loan", "start_date", &s)?,
+        end_date: req_date("loan", "end_date", &e)?,
         status: r.get(7)?,
         memo: r.get(9)?,
         created_by: r.get(10)?,
         created_at: r.get(11)?,
         voucher_id: r.get(12)?,
         settle_voucher_id: r.get(13)?,
-        settle_date: r
-            .get::<_, Option<String>>(14)?
-            .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
+        settle_date: opt_date_req("loan", "settle_date", r.get(14)?)?,
     })
 }
 
@@ -1033,8 +1058,7 @@ fn map_count(r: &rusqlite::Row) -> rusqlite::Result<CashCount> {
     Ok(CashCount {
         id: r.get(0)?,
         period: Period::from_ymm(r.get(1)?),
-        date: NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1977, 1, 1).unwrap()),
+        date: req_date("cash_count", "date", &date)?,
         account_code: r.get(3)?,
         book_amount: m(&r.get::<_, String>(4)?),
         counted: m(&r.get::<_, String>(5)?),
@@ -1290,8 +1314,7 @@ fn map_check(r: &rusqlite::Row) -> rusqlite::Result<CheckRow> {
         bank_account: r.get(3)?,
         payee: r.get(4)?,
         amount: m(&r.get::<_, String>(5)?),
-        issued_date: NaiveDate::parse_from_str(&d, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+        issued_date: req_date("check_register", "issued_date", &d)?,
         status: r.get(7)?,
         memo: r.get(8)?,
         created_by: r.get(9)?,
@@ -1401,26 +1424,21 @@ pub struct Advance {
     pub created_at: String,
 }
 
-fn opt_date(s: Option<String>) -> Option<NaiveDate> {
-    s.and_then(|x| NaiveDate::parse_from_str(&x, "%Y-%m-%d").ok())
-}
-
 fn map_advance(r: &rusqlite::Row) -> rusqlite::Result<Advance> {
     let d: String = r.get(3)?;
     Ok(Advance {
         id: r.get(0)?,
         no: r.get(1)?,
         period: Period::from_ymm(r.get(2)?),
-        date: NaiveDate::parse_from_str(&d, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+        date: req_date("advance", "date", &d)?,
         employee: r.get(4)?,
         purpose: r.get(5)?,
         amount: m(&r.get::<_, String>(6)?),
         pay_account: r.get(7)?,
         status: r.get(8)?,
-        paid_date: opt_date(r.get(9)?),
+        paid_date: opt_date_req("advance", "paid_date", r.get(9)?)?,
         paid_voucher_id: r.get(10)?,
-        settle_date: opt_date(r.get(11)?),
+        settle_date: opt_date_req("advance", "settle_date", r.get(11)?)?,
         settle_voucher_id: r.get(12)?,
         expense_account: r.get(13)?,
         memo: r.get(14)?,
@@ -1703,8 +1721,7 @@ fn map_shift(r: &rusqlite::Row) -> rusqlite::Result<CashShift> {
     Ok(CashShift {
         id: r.get(0)?,
         period: Period::from_ymm(r.get(1)?),
-        date: NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+        date: req_date("cash_shift", "date", &date)?,
         from_user: r.get(3)?,
         to_user: r.get(4)?,
         cash_balance: m(&r.get::<_, String>(5)?),
@@ -2333,6 +2350,84 @@ mod tests {
         assert_eq!(rows[0].account_code, "1001");
         assert_eq!(rows[0].budget, mon("1500"));
         assert_eq!(rows[0].actual, mon("1000"), "实际=当期已记账净额");
+    }
+
+    /// 坏日期不再静默退回 1970-01-01：直改库里的日期串，读回来必须报错并指出表/列/原值。
+    ///
+    /// 这条守的是「看得见的错」而不是「看得见的数」——静默退到 1970 时界面照样有行、
+    /// 报表照样出数，只是金额挂在一个根本不存在的月份上，对账时极难追溯。
+    #[test]
+    fn corrupted_bill_date_is_reported_not_silently_epoch() {
+        let db = tmpdb("bill_bad_date");
+        let p = Period::new(2026, 1).unwrap();
+        let mut b = Bill {
+            id: 0,
+            kind: "receivable".into(),
+            no: "PJ900".into(),
+            period: p,
+            issue_date: d(2026, 1, 5),
+            due_date: d(2026, 4, 5),
+            counterpart: "客户甲".into(),
+            bank: "工行".into(),
+            amount: mon("100"),
+            status: "in_hand".into(),
+            handled_date: None,
+            memo: String::new(),
+            created_by: "u".into(),
+            created_at: String::new(),
+            voucher_id: None,
+        };
+        bill_save(&db, &mut b).unwrap();
+        // 绕过 bill_save 的校验，直接把坏串写进库：模拟手工改库/老版本残留/导入残缺
+        db.conn()
+            .execute(
+                "UPDATE bill SET due_date='2026-13-40' WHERE id=?1",
+                rusqlite::params![b.id],
+            )
+            .unwrap();
+        let err = bill_list(&db, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bill.due_date") && msg.contains("2026-13-40"),
+            "错误信息应指出具体表列与原值，实际：{msg}"
+        );
+        assert!(!msg.contains("1970"), "不应再退回 1970：{msg}");
+    }
+
+    /// 可空日期列（借款结清日、借支还款日）的坏值同样必须报错，不能被 `.ok()` 吞成 None。
+    #[test]
+    fn corrupted_optional_date_is_reported_not_swallowed() {
+        let db = tmpdb("loan_bad_settle");
+        let mut l = Loan {
+            id: 0,
+            kind: "borrow".into(),
+            no: "JK900".into(),
+            bank: "建行".into(),
+            principal: mon("1000"),
+            rate_pct: mon("4.35"),
+            start_date: d(2026, 1, 1),
+            end_date: d(2026, 12, 31),
+            status: "open".into(),
+            memo: String::new(),
+            created_by: "u".into(),
+            created_at: String::new(),
+            voucher_id: None,
+            settle_voucher_id: None,
+            settle_date: None,
+        };
+        loan_save(&db, &mut l).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE loan SET settle_date='待定' WHERE id=?1",
+                rusqlite::params![l.id],
+            )
+            .unwrap();
+        let err = loan_list(&db, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("loan.settle_date") && msg.contains("待定"),
+            "错误信息应指出具体表列与原值，实际：{msg}"
+        );
     }
 
     #[test]

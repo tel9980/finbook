@@ -597,7 +597,9 @@ function renderInvoices(main, d) {
       ${can("voucher_new") ? `<button class="btn primary" id="inv-new">新增发票</button>` : ""}
     </div>
     <div class="panel" style="padding:0;overflow:hidden">
-      <table class="grid" id="inv-list">
+      <table class="grid" id="inv-list"
+        data-empty-title="还没有登记发票"
+        data-empty-hint="点上面的「导入发票」可以直接读 PDF / XML / JSON 电子发票或票面二维码图片，认出来的字段填进表单、你核对后再存。"><!-- 空态见 app-shell.js -->
         <thead><tr>
           <th>类型</th><th>发票号码</th><th>开票日期</th><th>购买方</th><th>销售方</th>
           <th class="num">不含税</th><th class="num">税额</th><th class="num">价税合计</th><th>状态</th><th></th>

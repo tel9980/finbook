@@ -283,7 +283,10 @@ function openQuickSearch() {
   const input = $("#qs-input", mask);
   const box = $("#qs-results", mask);
   input.focus();
-  const KIND = { voucher: "凭证", po: "采购订单", so: "销售订单", req: "请购单", claim: "报销单", aux: "档案" };
+  const KIND = {
+    voucher: "凭证", po: "采购订单", so: "销售订单", req: "请购单", claim: "报销单",
+    aux: "档案", account: "科目", invoice: "发票", asset: "资产",
+  };
   let timer = null;
   const run = async () => {
     const kw = input.value.trim();
@@ -293,11 +296,26 @@ function openQuickSearch() {
       const rows = r.rows || [];
       box.className = "";
       box.innerHTML = rows.length
-        ? rows.map((x, i) => `<button class="btn ghost" data-qs="${i}" data-view="${esc(x.view)}" data-auxkind="${esc(x.aux_kind || "")}" style="display:flex;width:100%;justify-content:space-between;gap:8px;margin-bottom:4px;text-align:left">
+        ? rows.map((x, i) => `<button class="btn ghost" data-qs="${i}" data-view="${esc(x.view)}" data-auxkind="${esc(x.aux_kind || "")}" data-query="${esc(x.query || "")}" style="display:flex;width:100%;justify-content:space-between;gap:8px;margin-bottom:4px;text-align:left">
             <span><span class="tag">${KIND[x.kind] || esc(x.kind)}</span> ${esc(x.label)}</span>
             <span class="muted" style="font-size:12px;white-space:nowrap">${esc(x.sub || "")}</span></button>`).join("")
         : `<div class="muted">无匹配结果</div>`;
-      $all("[data-qs]", mask).forEach((b) => b.onclick = () => { closeModal(); if (b.dataset.auxkind) state.auxKind = b.dataset.auxkind; goView(b.dataset.view); });
+      $all("[data-qs]", mask).forEach((b) => b.onclick = () => {
+        closeModal();
+        if (b.dataset.auxkind) state.auxKind = b.dataset.auxkind;
+        // 搜索结果是「带着筛选条件进去」而不是「只跳页面」：科目命中要直接落在
+        // 明细账上、且科目编码已填好，否则用户跳到明细账还得再输一遍编码。
+        // 走 viewState 而不是给 goView 加参数：saveViewState/restoreViewState
+        // 已经按 input id 还原筛选框，这里只是预先塞一份快照。
+        const q = b.dataset.query || "";
+        if (q) {
+          const acc = /(?:^|&)account=([^&]*)/.exec(q);
+          if (acc) {
+            viewState[b.dataset.view] = { v: 1, fields: { "l-code": decodeURIComponent(acc[1]) }, scroll: 0 };
+          }
+        }
+        goView(b.dataset.view);
+      });
     } catch (e) { box.innerHTML = `<div style="color:var(--err)">${esc(e.message)}</div>`; }
   };
   input.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 260); };
