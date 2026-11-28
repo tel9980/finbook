@@ -761,6 +761,59 @@ console.log(`mutate-rust：${rustList.cases.length} 条变异，全部仍能在�
   console.log("发版门禁：等同一 SHA 的 CI 全绿，不重复跑 cargo test");
 }
 
+// ---- 2.495 Dockerfile 预取层必须给每一个声明的 bench 造占位文件 -------------
+//
+// Dockerfile 的依赖预取层只拷贝各 crate 的 Cargo.toml + 伪造空源码，先跑一遍
+// `cargo build --release --locked` 让依赖编译产物进层缓存。问题在于：**Cargo 解析
+// 清单时会检查 `[[bench]]` 声明的文件在不在磁盘上**，缺一个就直接
+// `can't find `balances` bench at `benches/balances.rs`` 让整层 FAIL。
+//
+// v1.8.129 就踩了这个：补注册 balances/vouchers 两个 bench（它们此前是孤儿，
+// `cargo bench --bench balances` 一直跑 0 tests），却忘了同步 Dockerfile 的
+// 占位文件 —— 于是 CI 的 Docker smoke test 在「构建镜像」那一步红，
+// 而本地 cargo test 全绿、preflight 七步全绿，完全看不出来。
+//
+// 这条检查就是那个缺口：Dockerfile 里出现的每一个 bench 都要有对应占位。
+{
+  const dockerfile = fs.readFileSync("Dockerfile", "utf8");
+  const crateDirs = fs
+    .readdirSync("crates", { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => path.join("crates", e.name));
+  const declared = [];
+  for (const dir of crateDirs) {
+    const manifest = path.join(dir, "Cargo.toml");
+    if (!fs.existsSync(manifest)) continue;
+    const src = fs.readFileSync(manifest, "utf8");
+    // 只看 [[bench]] 段里的 name = "..."；[package] 的 name 不算。
+    for (const seg of src.split("[[bench]]").slice(1)) {
+      const end = seg.search(/\n\[/);
+      const body = end >= 0 ? seg.slice(0, end) : seg;
+      const m = body.match(/name\s*=\s*"([^"]+)"/);
+      if (!m) continue;
+      // 显式写 path 的以 path 为准，否则按 Cargo 默认约定 benches/<name>.rs。
+      const pm = body.match(/path\s*=\s*"([^"]+)"/);
+      declared.push({
+        crate: path.basename(dir),
+        name: m[1],
+        file: pm ? path.join(dir, pm[1]) : path.join(dir, "benches", `${m[1]}.rs`),
+      });
+    }
+  }
+  const missing = declared.filter((d) => !dockerfile.includes(d.file.replace(/\\/g, "/")));
+  if (missing.length) {
+    console.log(
+      "FAIL Dockerfile 预取层没给这些 bench 造占位文件 —— " +
+        "\n     Cargo 解析清单时要求 [[bench]] 声明的文件真实存在，缺一个就让镜像构建整层 FAIL" +
+        "\n     （本地 cargo test / preflight 全绿也看不出来，只有 CI 的 Docker smoke test 会红）：" +
+        missing.map((d) => `\n       · ${d.crate} 的 ${d.name} → ${d.file}`).join("")
+    );
+    bad++;
+  } else if (declared.length) {
+    console.log(`Dockerfile 预取层：${declared.length} 个 bench 都有占位文件`);
+  }
+}
+
 // ---- 2.5 测试夹具不许靠继承内控闸门的默认值 --------------------------------
 //
 // 扫**每一个**测试代码里的 `BookOptions` 字面量，要求显式写出 `enable_audit` 与
@@ -1510,6 +1563,19 @@ if (process.argv.includes("--selftest")) {
     {
       name: "CI 里出现重名 job",
       apply: () => poke(ymlPath, "  clippy:\n", "  clippy:\n  clippy:\n"),
+    },
+    {
+      // 守的是 v1.8.129 那个真实漏改：Cargo.toml 声明了 bench、Dockerfile 的
+      // 预取层却没造占位文件 → 镜像构建整层 FAIL，而本地全绿。
+      name: "Dockerfile 预取层漏掉某个已声明的 bench 占位",
+      apply: () => {
+        const p2 = "Dockerfile";
+        const o = fs.readFileSync(p2, "utf8");
+        const after = o.replace(/ && echo 'fn main\(\) \{\}' > crates\/findb\/benches\/balances\.rs \\\n/, "\n");
+        if (after === o) throw new Error("探针失效：Dockerfile 里找不到 balances 占位那一行");
+        fs.writeFileSync(p2, after);
+        return () => fs.writeFileSync(p2, o);
+      },
     },
     {
       name: "CI 里混入制表符缩进",

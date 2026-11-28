@@ -19,6 +19,10 @@ COPY crates/finui/Cargo.toml crates/finui/
 COPY crates/finbook/Cargo.toml crates/finbook/
 COPY crates/finweb/Cargo.toml crates/finweb/
 # 预取依赖（等价源码占位，让 cargo 缓存依赖编译产物）
+# 注意：这里必须给 crates/findb/Cargo.toml 里每一个 [[bench]] 都造占位文件。
+# Cargo 解析清单时只认「已声明的 bench 名字 + 磁盘上确实存在该文件」，缺一个就
+# 直接 `can't find balances bench at benches/balances.rs` 让整层 FAIL（v1.8.129
+# 补注册 balances/vouchers 两个 bench 时就漏了这一步，Docker smoke test 红）。
 RUN mkdir -p crates/fincore/src crates/findb/src crates/finui/src crates/finbook/src crates/finweb/src crates/findb/benches \
  && echo '' > crates/fincore/src/lib.rs \
  && echo '' > crates/findb/src/lib.rs \
@@ -27,6 +31,8 @@ RUN mkdir -p crates/fincore/src crates/findb/src crates/finui/src crates/finbook
  && echo 'fn main() {}' > crates/finbook/build.rs \
  && echo 'fn main() {}' > crates/finweb/src/main.rs \
  && echo 'fn main() {}' > crates/findb/benches/hot_reads.rs \
+ && echo 'fn main() {}' > crates/findb/benches/balances.rs \
+ && echo 'fn main() {}' > crates/findb/benches/vouchers.rs \
  && cargo build --release --locked -p finweb
 # 拷贝真实源码并构建。
 # 注意：预取层留下的空占位库产物与指纹仍在 target 里，而 COPY 保留源文件
