@@ -30,13 +30,16 @@ use crate::DbError;
 /// v59：发票识别留痕（invoice.parse_* / raw_text / needs_review）+ 银行流水内容指纹
 ///     （bank_statement.statement_hash，重复导入同一段流水不再重复入账）
 /// v60：科目明细期初查询的复合索引（voucher_entry(account_code, period)）；纯建索引不加列
+/// v61：加工费报价的税率与取整（price_rule.tax_rate / tax_incl / round_mode / round_to）
+/// v62：报价单多行明细（quotation_line 表）+ 单据级税与合计（quotation.total_*）、
+///     有效期（valid_until）与取整（round_mode / round_to）
 ///
 /// 抬版本号不是形式主义：`init` 的早退条件是
 /// `version >= SCHEMA_VERSION && tables_complete`，而 `tables_complete`
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 61;
+pub const SCHEMA_VERSION: i64 = 62;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -972,7 +975,7 @@ CREATE INDEX IF NOT EXISTS idx_ph ON price_history(item_code, supplier_code);
 -- v12：销售深化（报价单 / 发货 / 收款）
 -- ===========================================================================
 
--- 销售报价单
+-- 销售报价单（v12 单行版；v62 起为「一单多行」的单据头，明细在 quotation_line）
 CREATE TABLE IF NOT EXISTS quotation (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     no          TEXT NOT NULL UNIQUE,
@@ -986,9 +989,41 @@ CREATE TABLE IF NOT EXISTS quotation (
     unit_price  TEXT NOT NULL DEFAULT '0',
     status      TEXT NOT NULL DEFAULT 'draft', -- draft / approved / converted / cancelled
     prepared_by TEXT NOT NULL DEFAULT '',
-    memo        TEXT NOT NULL DEFAULT ''
+    memo        TEXT NOT NULL DEFAULT '',
+    -- v62：单据级金额与税。明细为空时（历史单行单）这些列沿用旧 item_/qty/unit_price。
+    total_amount TEXT NOT NULL DEFAULT '0',  -- 不含税合计
+    total_tax    TEXT NOT NULL DEFAULT '0',  -- 税额合计
+    total_incl   TEXT NOT NULL DEFAULT '0',  -- 价税合计（已取整）
+    valid_until  TEXT NOT NULL DEFAULT '',   -- 报价有效期，空 = 长期有效
+    round_mode   TEXT NOT NULL DEFAULT '',   -- 单据级取整口径，空 = 不取整
+    round_to     TEXT NOT NULL DEFAULT '0.01'
 );
 CREATE INDEX IF NOT EXISTS idx_quo_period ON quotation(period);
+
+-- v62：报价单明细行（一单多行，行业务字段与 so_line 对齐并额外带口径/规格/取整）
+CREATE TABLE IF NOT EXISTS quotation_line (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    quo_id     INTEGER NOT NULL REFERENCES quotation(id) ON DELETE CASCADE,
+    line_no    INTEGER NOT NULL DEFAULT 0,
+    item_code  TEXT NOT NULL DEFAULT '',
+    item_name  TEXT NOT NULL DEFAULT '',
+    spec       TEXT NOT NULL DEFAULT '',
+    calc_unit  TEXT NOT NULL DEFAULT '',
+    process    TEXT NOT NULL DEFAULT '',
+    qty        TEXT NOT NULL DEFAULT '0',
+    calc_qty   TEXT NOT NULL DEFAULT '0',
+    rule_id    INTEGER NOT NULL DEFAULT 0,
+    unit_price TEXT NOT NULL DEFAULT '0',
+    tax_rate   TEXT NOT NULL DEFAULT '0',
+    tax_incl   INTEGER NOT NULL DEFAULT 0,
+    round_mode TEXT NOT NULL DEFAULT '',
+    round_to   TEXT NOT NULL DEFAULT '0.01',
+    amount     TEXT NOT NULL DEFAULT '0',
+    tax_amount TEXT NOT NULL DEFAULT '0',
+    total      TEXT NOT NULL DEFAULT '0',
+    memo       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_quo_line ON quotation_line(quo_id, line_no);
 
 -- 销售发货记录
 CREATE TABLE IF NOT EXISTS so_shipment (
@@ -2078,6 +2113,19 @@ const MIGRATE_V61: &[(&str, &str, &str)] = &[
     ("price_rule", "round_to", "TEXT NOT NULL DEFAULT '0.01'"),
 ];
 
+/// v61 → v62：报价单多行明细 + 单据级税与合计。
+///
+/// 纯加列（不进 `MIGRATE_V35` 那套），所以走 `migrate_generic`；
+/// `quotation_line` 表的建表与索引在 `migrate_v62` 里兜旧账套。
+const MIGRATE_V62: &[(&str, &str, &str)] = &[
+    ("quotation", "total_amount", "TEXT NOT NULL DEFAULT '0'"),
+    ("quotation", "total_tax", "TEXT NOT NULL DEFAULT '0'"),
+    ("quotation", "total_incl", "TEXT NOT NULL DEFAULT '0'"),
+    ("quotation", "valid_until", "TEXT NOT NULL DEFAULT ''"),
+    ("quotation", "round_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("quotation", "round_to", "TEXT NOT NULL DEFAULT '0.01'"),
+];
+
 const MIGRATE_V45: &[(&str, &str, &str)] = &[
     ("consign_doc", "so_id", "INTEGER NOT NULL DEFAULT 0"),
     ("consign_doc", "so_no", "TEXT NOT NULL DEFAULT ''"),
@@ -2642,6 +2690,9 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             migrate_v60(conn)?;
             // v61：加工费报价的税率与取整规则（纯加列，无索引引用）
             migrate_generic(conn, MIGRATE_V61)?;
+            // v62：报价单多行明细 + 单据级税与合计（加列 + 新表；表与索引在函数内建）
+            migrate_generic(conn, MIGRATE_V62)?;
+            migrate_v62(conn)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -2838,6 +2889,45 @@ fn migrate_v60(conn: &Connection) -> Result<(), DbError> {
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_entry_acct_period ON voucher_entry(account_code, period)",
         [],
+    )?;
+    Ok(())
+}
+
+/// v61 → v62：报价单从「一行」变成「一单多行」。
+///
+/// 两件事：
+/// 1. `quotation` 补单据级金额/税/有效期/取整六列（纯加列）；
+/// 2. 新建 `quotation_line` 明细表——建表语句写在 DDL 里，这里只兜旧账套
+///    （`CREATE TABLE IF NOT EXISTS` 对新账套由 DDL 建，对老账套此处补建）。
+///
+/// **索引必须在这里建，不能写进 DDL。** 老账套的 `quotation` DDL 不生效，只有走
+/// 迁移分支才会补列；若把 `idx_quo_line` 之类引用新列的索引写进 DDL，一旦
+/// 引用的是本迁移新增的列，整个 `init` 事务会回滚（见 `init` 里那段事故注释）。
+fn migrate_v62(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS quotation_line (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            quo_id     INTEGER NOT NULL REFERENCES quotation(id) ON DELETE CASCADE,
+            line_no    INTEGER NOT NULL DEFAULT 0,
+            item_code  TEXT NOT NULL DEFAULT '',
+            item_name  TEXT NOT NULL DEFAULT '',
+            spec       TEXT NOT NULL DEFAULT '',
+            calc_unit  TEXT NOT NULL DEFAULT '',
+            process    TEXT NOT NULL DEFAULT '',
+            qty        TEXT NOT NULL DEFAULT '0',
+            calc_qty   TEXT NOT NULL DEFAULT '0',
+            rule_id    INTEGER NOT NULL DEFAULT 0,
+            unit_price TEXT NOT NULL DEFAULT '0',
+            tax_rate   TEXT NOT NULL DEFAULT '0',
+            tax_incl   INTEGER NOT NULL DEFAULT 0,
+            round_mode TEXT NOT NULL DEFAULT '',
+            round_to   TEXT NOT NULL DEFAULT '0.01',
+            amount     TEXT NOT NULL DEFAULT '0',
+            tax_amount TEXT NOT NULL DEFAULT '0',
+            total      TEXT NOT NULL DEFAULT '0',
+            memo       TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_quo_line ON quotation_line(quo_id, line_no);",
     )?;
     Ok(())
 }
@@ -3051,6 +3141,7 @@ mod tests {
             .chain(MIGRATE_V45.iter())
             .chain(MIGRATE_V59.iter())
             .chain(MIGRATE_V61.iter())
+            .chain(MIGRATE_V62.iter())
         {
             // DROP COLUMN 不允许还有索引指着该列，先摘掉相关索引
             for idx in indexes_of(&conn, table) {
@@ -3086,6 +3177,7 @@ mod tests {
             .chain(MIGRATE_V45.iter())
             .chain(MIGRATE_V59.iter())
             .chain(MIGRATE_V61.iter())
+            .chain(MIGRATE_V62.iter())
         {
             assert!(
                 column_exists(&conn, table, col).unwrap(),

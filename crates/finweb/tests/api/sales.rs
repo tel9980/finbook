@@ -2823,8 +2823,9 @@ async fn quotation_price_comes_from_price_list_and_stays() {
     assert_eq!(resp.status(), StatusCode::OK, "存报价单");
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     assert_eq!(
-        money_num(v["price"]["unit_price"].as_str().unwrap()),
-        0.2808
+        money_num(v["lines"][0]["unit_price"].as_str().unwrap()),
+        0.2808,
+        "首个明细行的单价要由价目表算出来（v62 起 lines 回传每一行）"
     );
     let qid = v["id"].as_i64().unwrap();
 
@@ -2928,6 +2929,177 @@ async fn quotation_print_form_carries_the_spec_breakdown() {
     assert!(html.contains("硬质氧化"), "要带工艺");
     assert!(html.contains("含送货"), "要带原备注");
     assert!(!html.contains("税率"), "报价单默认不显示税率列");
+}
+
+/// v62：多行报价单 —— 两行、一行不含税一行含税，经 HTTP 存取后税额/合计都保真，
+/// 列表接口把每一行都带回去（前端多行编辑器靠它回填）。
+#[tokio::test]
+async fn quotation_multiline_over_http_keeps_tax_and_lists_lines() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/dashboard", &sid))
+        .await
+        .unwrap();
+    let dash: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let cur_ymm: i32 = dash["current_period"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .parse()
+        .unwrap();
+    let d = format!("{}-20", dash["current_period"].as_str().unwrap());
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/quote",
+            &sid,
+            serde_json::json!({
+                "id": 0, "period": cur_ymm, "date": d, "customer_code": "C01",
+                "customer_name": "客户甲", "status": "draft", "prepared_by": "",
+                "memo": "", "round_to": "0.01",
+                "lines": [
+                    { "item_code": "MB31", "item_name": "支件", "qty": "10", "unit_price": "100",
+                      "tax_rate": "0.13", "tax_incl": false },
+                    { "item_code": "MB32", "item_name": "半成品", "qty": "2", "unit_price": "113",
+                      "tax_rate": "0.13", "tax_incl": true }
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "存多行报价单");
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let qid = v["id"].as_i64().unwrap();
+    assert_eq!(v["line_count"].as_i64(), Some(2));
+    let lines = v["lines"].as_array().unwrap();
+    assert_eq!(money_num(lines[0]["amount"].as_str().unwrap()), 1000.0);
+    assert_eq!(money_num(lines[0]["tax_amount"].as_str().unwrap()), 130.0);
+    assert_eq!(
+        money_num(lines[1]["amount"].as_str().unwrap()),
+        200.0,
+        "含税 226 拆出不含税 200"
+    );
+    assert_eq!(money_num(lines[1]["tax_amount"].as_str().unwrap()), 26.0);
+    assert_eq!(money_num(v["total_tax"].as_str().unwrap()), 156.0);
+    assert_eq!(money_num(v["total_incl"].as_str().unwrap()), 1356.0);
+
+    // 列表把明细行带回去（前端编辑器打开某单时要回填）
+    let lr = handlers::router(state.clone())
+        .oneshot(authed_get("/api/sales/quote", &sid))
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_str(&body_string(lr).await).unwrap();
+    let row = list["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(qid))
+        .unwrap();
+    assert_eq!(row["lines"].as_array().unwrap().len(), 2, "列表要带明细行");
+}
+
+/// v62：生命周期 HTTP 端 —— 草稿可改（PUT）、可删（DELETE）；审批后不可改；
+/// 已作废/已审批可复制成新草稿（POST /copy）。
+#[tokio::test]
+async fn quotation_lifecycle_over_http() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/dashboard", &sid))
+        .await
+        .unwrap();
+    let dash: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let cur_ymm: i32 = dash["current_period"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .parse()
+        .unwrap();
+    let d = format!("{}-21", dash["current_period"].as_str().unwrap());
+
+    let mk = |state: Arc<WebState>, sid: String, d: String| async move {
+        let resp = handlers::router(state.clone())
+            .oneshot(authed_post(
+                "/api/sales/quote",
+                &sid,
+                serde_json::json!({
+                    "id": 0, "period": cur_ymm, "date": d, "customer_code": "C01",
+                    "customer_name": "客户甲", "status": "draft", "prepared_by": "",
+                    "round_to": "0.01",
+                    "lines": [{ "item_code": "MB31", "qty": "1", "unit_price": "10" }]
+                }),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        v["id"].as_i64().unwrap()
+    };
+
+    // 草稿可改
+    let qid = mk(state.clone(), sid.clone(), d.clone()).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_put(
+            &format!("/api/sales/quote/{qid}"),
+            &sid,
+            serde_json::json!({
+                "id": qid, "period": cur_ymm, "date": d, "customer_code": "C01",
+                "customer_name": "客户甲", "status": "draft", "prepared_by": "",
+                "round_to": "0.01",
+                "lines": [{ "item_code": "MB31", "qty": "2", "unit_price": "10" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "草稿改单");
+
+    // 草稿可删
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_delete(&format!("/api/sales/quote/{qid}"), &sid))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "草稿删除");
+
+    // 审批后不可改
+    let qid2 = mk(state.clone(), sid.clone(), d.clone()).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/sales/quote/{qid2}/approve"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "审批");
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_put(
+            &format!("/api/sales/quote/{qid2}"),
+            &sid,
+            serde_json::json!({
+                "id": qid2, "period": cur_ymm, "date": d, "customer_code": "C01",
+                "customer_name": "客户甲", "status": "draft", "prepared_by": "",
+                "round_to": "0.01",
+                "lines": [{ "item_code": "MB31", "qty": "3", "unit_price": "10" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(!resp.status().is_success(), "已审批不能改（应报错）");
+
+    // 复制成新草稿
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/sales/quote/{qid2}/copy"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "复制");
+    let new_id = serde_json::from_str::<serde_json::Value>(&body_string(resp).await).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(new_id, qid2, "复制生成新单");
 }
 
 /// 报价单转成订单后单价被改（说好 0.28、结算按 0.31）：对账表把差价点名。

@@ -28,28 +28,56 @@ pub struct Quotation {
     pub date: NaiveDate,
     pub customer_code: String,
     pub customer_name: String,
+    /// 首行物料（保留给老报表/老打印：始终同步 lines 的第一行）
+    #[serde(default)]
     pub item_code: String,
+    #[serde(default)]
     pub item_name: String,
+    #[serde(default)]
     pub qty: Money,
+    #[serde(default)]
     pub unit_price: Money,
     pub status: String, // draft / approved / converted / cancelled
+    #[serde(default)]
     pub prepared_by: String,
+    #[serde(default)]
     pub memo: String,
-    /// 规格（如 1250*250*3；空 = 不按规格算）
+    /// 规格（首行快照，如 1250*250*3；空 = 不按规格算）
     #[serde(default)]
     pub spec: String,
-    /// 计价口径（㎡ / 米 / kg；空 = 按库存单位）
+    /// 计价口径（首行快照，㎡ / 米 / kg；空 = 按库存单位）
     #[serde(default)]
     pub calc_unit: String,
-    /// 工艺档（硬质氧化 …；空 = 不分档）
+    /// 工艺档（首行快照，硬质氧化 …；空 = 不分档）
     #[serde(default)]
     pub process: String,
-    /// 折算后的计价数量快照（93.75 ㎡ 这种）
+    /// 折算后的计价数量快照（首行，93.75 ㎡ 这种）
     #[serde(default)]
     pub calc_qty: String,
-    /// 用的是哪一条价（0 = 手填或老单子）
+    /// 用的是哪一条价（首行，0 = 手填或老单子）
     #[serde(default)]
     pub rule_id: i64,
+    // ---- v62：单据级金额与税 ----
+    /// 不含税合计（明细为空时 = qty × unit_price）
+    #[serde(default)]
+    pub total_amount: Money,
+    /// 税额合计
+    #[serde(default)]
+    pub total_tax: Money,
+    /// 价税合计（已按 round_mode / round_to 取整）
+    #[serde(default)]
+    pub total_incl: Money,
+    /// 报价有效期（YYYY-MM-DD；空 = 长期有效）
+    #[serde(default)]
+    pub valid_until: String,
+    /// 单据级取整口径（'' / down / round / up；空 = 不取整）
+    #[serde(default)]
+    pub round_mode: String,
+    #[serde(default)]
+    pub round_to: Money,
+    /// 明细行（v62 起一单多行；为空时按首行单物料老逻辑处理）
+    #[serde(default)]
+    pub lines: Vec<QuotationLine>,
 }
 
 impl Default for Quotation {
@@ -73,8 +101,63 @@ impl Default for Quotation {
             process: String::new(),
             calc_qty: String::new(),
             rule_id: 0,
+            total_amount: Money::ZERO,
+            total_tax: Money::ZERO,
+            total_incl: Money::ZERO,
+            valid_until: String::new(),
+            round_mode: String::new(),
+            round_to: Money::ZERO,
+            lines: Vec::new(),
         }
     }
+}
+
+/// 报价单明细行（v62）。字段与 `so_line` 对齐，另外带「规格 / 口径 / 工艺 / 取整」，
+/// 这样报价单才能把「这个价怎么算出来的」原样留档，转订单时整段带过去。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct QuotationLine {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub quo_id: i64,
+    #[serde(default)]
+    pub line_no: i64,
+    #[serde(default)]
+    pub item_code: String,
+    #[serde(default)]
+    pub item_name: String,
+    #[serde(default)]
+    pub spec: String,
+    #[serde(default)]
+    pub calc_unit: String,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub qty: Money,
+    #[serde(default)]
+    pub calc_qty: String,
+    #[serde(default)]
+    pub rule_id: i64,
+    #[serde(default)]
+    pub unit_price: Money,
+    #[serde(default)]
+    pub tax_rate: Money,
+    #[serde(default)]
+    pub tax_incl: bool,
+    #[serde(default)]
+    pub round_mode: String,
+    #[serde(default)]
+    pub round_to: Money,
+    /// 不含税金额（= qty × unit_price 摊回后 round2）
+    #[serde(default)]
+    pub amount: Money,
+    #[serde(default)]
+    pub tax_amount: Money,
+    /// 价税合计（行级，已取整）
+    #[serde(default)]
+    pub total: Money,
+    #[serde(default)]
+    pub memo: String,
 }
 
 fn map_quo(r: &rusqlite::Row) -> rusqlite::Result<Quotation> {
@@ -98,11 +181,114 @@ fn map_quo(r: &rusqlite::Row) -> rusqlite::Result<Quotation> {
         process: r.get(15)?,
         calc_qty: r.get(16)?,
         rule_id: r.get(17)?,
+        total_amount: crate::read_money(r, 18)?,
+        total_tax: crate::read_money(r, 19)?,
+        total_incl: crate::read_money(r, 20)?,
+        valid_until: r.get(21)?,
+        round_mode: r.get(22)?,
+        round_to: crate::read_money(r, 23)?,
+        lines: Vec::new(),
     })
 }
 
 const Q_COLS: &str = "id,no,period,date,customer_code,customer_name,item_code,item_name,\
-     qty,unit_price,status,prepared_by,memo,spec,calc_unit,process,calc_qty,rule_id";
+     qty,unit_price,status,prepared_by,memo,spec,calc_unit,process,calc_qty,rule_id,\
+     total_amount,total_tax,total_incl,valid_until,round_mode,round_to";
+
+const QL_COLS: &str = "id,quo_id,line_no,item_code,item_name,spec,calc_unit,process,qty,\
+     calc_qty,rule_id,unit_price,tax_rate,tax_incl,round_mode,round_to,amount,tax_amount,total,memo";
+
+fn map_quo_line(r: &rusqlite::Row) -> rusqlite::Result<QuotationLine> {
+    Ok(QuotationLine {
+        id: r.get(0)?,
+        quo_id: r.get(1)?,
+        line_no: r.get(2)?,
+        item_code: r.get(3)?,
+        item_name: r.get(4)?,
+        spec: r.get(5)?,
+        calc_unit: r.get(6)?,
+        process: r.get(7)?,
+        qty: m(&r.get::<_, String>(8)?),
+        calc_qty: r.get(9)?,
+        rule_id: r.get(10)?,
+        unit_price: m(&r.get::<_, String>(11)?),
+        tax_rate: m(&r.get::<_, String>(12)?),
+        tax_incl: r.get::<_, i64>(13)? != 0,
+        round_mode: r.get(14)?,
+        round_to: m(&r.get::<_, String>(15)?),
+        amount: m(&r.get::<_, String>(16)?),
+        tax_amount: m(&r.get::<_, String>(17)?),
+        total: m(&r.get::<_, String>(18)?),
+        memo: r.get(19)?,
+    })
+}
+
+/// 读一张报价单的全部明细行（按 line_no）。
+pub fn quo_lines(db: &Db, quo_id: i64) -> DbResult<Vec<QuotationLine>> {
+    let mut st = db.conn().prepare(&format!(
+        "SELECT {QL_COLS} FROM quotation_line WHERE quo_id=?1 ORDER BY line_no, id"
+    ))?;
+    let rows = st
+        .query_map([quo_id], map_quo_line)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// 行级价税分离：与 `processfee::split_tax` 同口径，但这里按「行是否含税」独立算。
+///
+/// - `incl=false`：`unit_price` 是不含税单价 → `amount = qty×price`，`tax = round2(amount×rate)`
+/// - `incl=true` ：`unit_price` 是含税单价   → `total = qty×price`，`tax = round2(total×rate/(1+rate))`，`amount = total − tax`
+///
+/// 顺序不能反：先除再减会跑出 1 分尾差，发票惯例是税额吸收尾差。
+fn line_split(qty: Money, price: Money, rate: Money, incl: bool) -> (Money, Money, Money) {
+    let gross = (qty * price).round2();
+    if rate.is_zero() {
+        return (gross, Money::ZERO, gross);
+    }
+    if incl {
+        // 税额 = 含税 × 税率 / (1 + 税率)，再让不含税 = 含税 − 税额 吸收尾差。
+        // 不能拿 gross/(1+rate) 当税额（那是「不含税」，写反了税额会变成价）。
+        let denom = Money::ONE + rate;
+        let tax = (gross * rate)
+            .checked_div(denom)
+            .map(|x| x.round2())
+            .unwrap_or(Money::ZERO);
+        let amount = gross - tax;
+        (amount, tax, gross)
+    } else {
+        let amount = gross;
+        let tax = (amount * rate).round2();
+        (amount, tax, amount + tax)
+    }
+}
+
+/// 重算并回填一张报价单的合计（不含税 / 税额 / 价税合计），并按单据级取整口径取整。
+///
+/// 有明细行时按行汇总；没有明细（历史单行单）时按首行 qty×unit_price 兜底
+/// （历史单不含税，税额为 0）。
+fn quo_recompute_totals(q: &mut Quotation) {
+    let (mut amt, mut tax, mut incl) = (Money::ZERO, Money::ZERO, Money::ZERO);
+    if q.lines.is_empty() {
+        let gross = (q.qty * q.unit_price).round2();
+        amt = gross;
+        incl = gross;
+    } else {
+        for l in &q.lines {
+            amt += l.amount;
+            tax += l.tax_amount;
+            incl += l.total;
+        }
+    }
+    if !q.round_mode.trim().is_empty() && !q.round_to.is_zero() {
+        let rounded = crate::processfee::apply_round(incl, &q.round_mode, q.round_to);
+        // 取整差额并入税额一侧（保证 amount + tax == total 恒等）
+        tax += rounded - incl;
+        incl = rounded;
+    }
+    q.total_amount = amt;
+    q.total_tax = tax;
+    q.total_incl = incl;
+}
 
 pub fn quo_next_no(db: &Db, period: Period) -> DbResult<String> {
     let prefix = format!(
@@ -119,11 +305,41 @@ pub fn quo_next_no(db: &Db, period: Period) -> DbResult<String> {
 }
 
 pub fn quo_save(db: &Db, q: &mut Quotation) -> DbResult<i64> {
+    // 明细行先算好行级金额，再汇总单据合计
+    for l in q.lines.iter_mut() {
+        let (a, t, tot) = line_split(l.qty, l.unit_price, l.tax_rate, l.tax_incl);
+        l.amount = a;
+        l.tax_amount = t;
+        l.total = tot;
+    }
+    q.lines.sort_by_key(|l| l.line_no);
+    for (i, l) in q.lines.iter_mut().enumerate() {
+        l.line_no = i as i64 + 1;
+    }
+    quo_recompute_totals(q);
+    // 主表首行快照同步（老报表/老打印直接读 item_code/qty/unit_price）
+    if let Some(first) = q.lines.first() {
+        q.item_code = first.item_code.clone();
+        q.item_name = first.item_name.clone();
+        q.qty = first.qty;
+        q.unit_price = first.unit_price;
+        q.spec = first.spec.clone();
+        q.calc_unit = first.calc_unit.clone();
+        q.process = first.process.clone();
+        q.calc_qty = first.calc_qty.clone();
+        q.rule_id = first.rule_id;
+    }
+    if q.status.trim().is_empty() {
+        q.status = "draft".to_string();
+    }
+
+    let tx = db.write_tx()?;
     let id = if q.id > 0 {
-        db.conn().execute(
+        tx.execute(
             "UPDATE quotation SET period=?2,date=?3,customer_code=?4,customer_name=?5,
              item_code=?6,item_name=?7,qty=?8,unit_price=?9,status=?10,prepared_by=?11,memo=?12,
-             spec=?13,calc_unit=?14,process=?15,calc_qty=?16,rule_id=?17
+             spec=?13,calc_unit=?14,process=?15,calc_qty=?16,rule_id=?17,
+             total_amount=?18,total_tax=?19,total_incl=?20,valid_until=?21,round_mode=?22,round_to=?23
              WHERE id=?1",
             rusqlite::params![
                 q.id,
@@ -142,15 +358,23 @@ pub fn quo_save(db: &Db, q: &mut Quotation) -> DbResult<i64> {
                 q.calc_unit,
                 q.process,
                 q.calc_qty,
-                q.rule_id
+                q.rule_id,
+                crate::exact_param(q.total_amount),
+                crate::exact_param(q.total_tax),
+                crate::exact_param(q.total_incl),
+                q.valid_until,
+                q.round_mode,
+                crate::exact_param(q.round_to),
             ],
         )?;
         q.id
     } else {
-        db.conn().execute(
+        tx.execute(
             "INSERT INTO quotation(no,period,date,customer_code,customer_name,item_code,item_name,
-             qty,unit_price,status,prepared_by,memo,spec,calc_unit,process,calc_qty,rule_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+             qty,unit_price,status,prepared_by,memo,spec,calc_unit,process,calc_qty,rule_id,
+             total_amount,total_tax,total_incl,valid_until,round_mode,round_to)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+             ?18,?19,?20,?21,?22,?23)",
             rusqlite::params![
                 q.no,
                 q.period.ymm(),
@@ -168,34 +392,81 @@ pub fn quo_save(db: &Db, q: &mut Quotation) -> DbResult<i64> {
                 q.calc_unit,
                 q.process,
                 q.calc_qty,
-                q.rule_id
+                q.rule_id,
+                crate::exact_param(q.total_amount),
+                crate::exact_param(q.total_tax),
+                crate::exact_param(q.total_incl),
+                q.valid_until,
+                q.round_mode,
+                crate::exact_param(q.round_to),
             ],
         )?;
-        db.conn().last_insert_rowid()
+        tx.last_insert_rowid()
     };
+    // 明细整删整插（草稿编辑最省心的做法；单据量小，不心疼）
+    tx.execute("DELETE FROM quotation_line WHERE quo_id=?1", [id])?;
+    for l in q.lines.iter_mut() {
+        tx.execute(
+            "INSERT INTO quotation_line(quo_id,line_no,item_code,item_name,spec,calc_unit,
+             process,qty,calc_qty,rule_id,unit_price,tax_rate,tax_incl,round_mode,round_to,
+             amount,tax_amount,total,memo)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            rusqlite::params![
+                id,
+                l.line_no,
+                l.item_code,
+                l.item_name,
+                l.spec,
+                l.calc_unit,
+                l.process,
+                crate::exact_param(l.qty),
+                l.calc_qty,
+                l.rule_id,
+                crate::exact_param(l.unit_price),
+                crate::exact_param(l.tax_rate),
+                if l.tax_incl { 1i64 } else { 0i64 },
+                l.round_mode,
+                crate::exact_param(l.round_to),
+                crate::exact_param(l.amount),
+                crate::exact_param(l.tax_amount),
+                crate::exact_param(l.total),
+                l.memo,
+            ],
+        )?;
+        l.quo_id = id;
+        l.id = tx.last_insert_rowid();
+    }
+    tx.commit()?;
     q.id = id;
     Ok(id)
 }
-
 pub fn quo_list(db: &Db, period: Period) -> DbResult<Vec<Quotation>> {
     let mut st = db.conn().prepare(&format!(
         "SELECT {Q_COLS} FROM quotation WHERE period=?1 ORDER BY id DESC"
     ))?;
-    let rows = st
+    let mut rows = st
         .query_map(rusqlite::params![period.ymm()], map_quo)?
         .collect::<Result<Vec<_>, _>>()?;
+    drop(st);
+    for q in rows.iter_mut() {
+        q.lines = quo_lines(db, q.id)?;
+    }
     Ok(rows)
 }
 
 pub fn quo_get(db: &Db, id: i64) -> DbResult<Option<Quotation>> {
-    db.conn()
+    let mut q: Option<Quotation> = db
+        .conn()
         .query_row(
             &format!("SELECT {Q_COLS} FROM quotation WHERE id=?1"),
             [id],
             map_quo,
         )
-        .optional()
-        .map_err(Into::into)
+        .optional()?;
+    if let Some(q) = q.as_mut() {
+        q.lines = quo_lines(db, q.id)?;
+    }
+    Ok(q)
 }
 
 /// 报价单打印行的说明：把「这个价怎么算出来的」拼进明细行的备注里，
@@ -219,6 +490,26 @@ pub fn quo_print_memo(q: &Quotation) -> String {
     bits.join("；")
 }
 
+/// 报价明细行的打印说明：与 [`quo_print_memo`] 同口径，但作用在单行上。
+/// 客户问「这行 0.28 怎么来的」时照着念；只讲锁在行上的快照（规格/折合/工艺），
+/// 不讲价目表当时的费率（后来可能改过，讲出来反而对不上）。
+pub fn quo_line_print_memo(l: &QuotationLine) -> String {
+    let mut bits: Vec<String> = Vec::new();
+    if !l.spec.trim().is_empty() {
+        bits.push(format!("规格 {}", l.spec.trim()));
+    }
+    if !l.calc_qty.trim().is_empty() && !l.calc_unit.trim().is_empty() {
+        bits.push(format!("折合 {} {}", l.calc_qty.trim(), l.calc_unit.trim()));
+    }
+    if !l.process.trim().is_empty() {
+        bits.push(format!("工艺 {}", l.process.trim()));
+    }
+    if !l.memo.trim().is_empty() {
+        bits.push(l.memo.trim().to_string());
+    }
+    bits.join("；")
+}
+
 /// 报价单审批：draft → approved
 pub fn quo_approve(db: &Db, id: i64) -> DbResult<()> {
     let q = quo_get(db, id)?.ok_or_else(|| fincore::FinError::msg("报价单不存在"))?;
@@ -230,8 +521,103 @@ pub fn quo_approve(db: &Db, id: i64) -> DbResult<()> {
     Ok(())
 }
 
-/// 报价单转销售订单（approved → converted）：按报价明细生成**草稿**销售订单
-/// （税率 0，可在订单明细里再调整；草稿不触发信用检查），并把报价单标记为已转换。
+/// 报价单改（仅草稿）：草稿允许反复改价改行；已审批/已转单的不许改，只能复制新版本。
+pub fn quo_update(db: &Db, q: &mut Quotation, who: &str) -> DbResult<i64> {
+    let cur = quo_get(db, q.id)?.ok_or_else(|| fincore::FinError::msg("报价单不存在"))?;
+    if cur.status != "draft" {
+        return Err(fincore::FinError::msg(format!(
+            "只有草稿能改（当前：{}）。已审批的报价请用「复制」生成新版本改价，原单保留",
+            cur.status
+        ))
+        .into());
+    }
+    q.no = cur.no.clone();
+    q.status = "draft".to_string();
+    let id = quo_save(db, q)?;
+    db.log(
+        who,
+        "销售",
+        "修改报价单",
+        &format!("{} {}", q.no, q.customer_name),
+    )?;
+    Ok(id)
+}
+
+/// 报价单删（仅草稿）。
+pub fn quo_delete(db: &Db, id: i64, who: &str) -> DbResult<()> {
+    let q = quo_get(db, id)?.ok_or_else(|| fincore::FinError::msg("报价单不存在"))?;
+    if q.status != "draft" {
+        return Err(fincore::FinError::msg(format!(
+            "只有草稿能删（当前：{}）。已发出的报价请用「作废」，保留痕迹",
+            q.status
+        ))
+        .into());
+    }
+    let tx = db.write_tx()?;
+    tx.execute("DELETE FROM quotation_line WHERE quo_id=?1", [id])?;
+    tx.execute("DELETE FROM quotation WHERE id=?1", [id])?;
+    tx.commit()?;
+    db.log(
+        who,
+        "销售",
+        "删除报价单",
+        &format!("{} {}", q.no, q.customer_name),
+    )?;
+    Ok(())
+}
+
+/// 报价单作废（draft / approved 可作废；converted 锁死）。
+pub fn quo_cancel(db: &Db, id: i64, reason: &str, who: &str) -> DbResult<()> {
+    let q = quo_get(db, id)?.ok_or_else(|| fincore::FinError::msg("报价单不存在"))?;
+    if q.status == "converted" {
+        return Err(fincore::FinError::msg("已转订单的报价单不能作废").into());
+    }
+    if q.status == "cancelled" {
+        return Ok(());
+    }
+    let memo = if reason.trim().is_empty() {
+        q.memo.clone()
+    } else if q.memo.trim().is_empty() {
+        format!("作废：{}", reason.trim())
+    } else {
+        format!("{}；作废：{}", q.memo.trim(), reason.trim())
+    };
+    db.conn().execute(
+        "UPDATE quotation SET status='cancelled', memo=?2 WHERE id=?1",
+        rusqlite::params![id, memo],
+    )?;
+    db.log(
+        who,
+        "销售",
+        "作废报价单",
+        &format!("{} {}", q.no, q.customer_name),
+    )?;
+    Ok(())
+}
+
+/// 报价单复制成新草稿：把任意状态的单子（含已审批/已转单）复制一份新的草稿，
+/// 供「客户要求改价但原价已发出」时另开新版本。原单不动。
+pub fn quo_copy(db: &Db, id: i64, who: &str) -> DbResult<i64> {
+    let src = quo_get(db, id)?.ok_or_else(|| fincore::FinError::msg("报价单不存在"))?;
+    let mut q = src.clone();
+    q.id = 0;
+    q.no = quo_next_no(db, src.period)?;
+    q.status = "draft".to_string();
+    q.prepared_by = who.to_string();
+    q.memo = format!("复制自 {}（原备注：{}）", src.no, src.memo.trim());
+    let mut lines = src.lines.clone();
+    for l in lines.iter_mut() {
+        l.id = 0;
+        l.quo_id = 0;
+    }
+    q.lines = lines;
+    let new_id = quo_save(db, &mut q)?;
+    db.log(who, "销售", "复制报价单", &format!("{} → {}", src.no, q.no))?;
+    Ok(new_id)
+}
+
+/// 报价单转销售订单（approved → converted）：按报价**明细行**生成草稿销售订单，
+/// **逐行带上税率与税额**（v62 起不再清零；以前税在转单时被丢掉，开票会多收一遍）。
 /// 先建订单后改状态；状态并发变化时报错（已生成的订单草稿可在订单列表删除）。
 pub fn quo_to_order(db: &Db, id: i64, who: &str) -> DbResult<i64> {
     let q = quo_get(db, id)?.ok_or_else(|| fincore::FinError::msg("报价单不存在"))?;
@@ -246,20 +632,39 @@ pub fn quo_to_order(db: &Db, id: i64, who: &str) -> DbResult<i64> {
         crate::scm::SalesOrder::new(q.period, q.date, &q.customer_code, &q.customer_name, who);
     so.no = crate::scm::so_next_no(db, q.period)?;
     so.memo = format!("由报价单 {} 转入", q.no);
-    let amount = (q.qty * q.unit_price).round2();
-    so.lines.push(crate::scm::SoLine {
-        id: 0,
-        so_id: 0,
-        item_code: q.item_code.clone(),
-        item_name: q.item_name.clone(),
-        qty_ordered: q.qty,
-        qty_shipped: Money::ZERO,
-        unit_price: q.unit_price,
-        tax_rate: Money::ZERO,
-        amount,
-        tax_amount: Money::ZERO,
-        memo: String::new(),
-    });
+    if q.lines.is_empty() {
+        // 历史单行单：按首行带税兜底（老单无税，rate=0）
+        let amount = (q.qty * q.unit_price).round2();
+        so.lines.push(crate::scm::SoLine {
+            id: 0,
+            so_id: 0,
+            item_code: q.item_code.clone(),
+            item_name: q.item_name.clone(),
+            qty_ordered: q.qty,
+            qty_shipped: Money::ZERO,
+            unit_price: q.unit_price,
+            tax_rate: Money::ZERO,
+            amount,
+            tax_amount: Money::ZERO,
+            memo: String::new(),
+        });
+    } else {
+        for l in &q.lines {
+            so.lines.push(crate::scm::SoLine {
+                id: 0,
+                so_id: 0,
+                item_code: l.item_code.clone(),
+                item_name: l.item_name.clone(),
+                qty_ordered: l.qty,
+                qty_shipped: Money::ZERO,
+                unit_price: l.unit_price,
+                tax_rate: l.tax_rate,
+                amount: l.amount,
+                tax_amount: l.tax_amount,
+                memo: crate::sales::quo_line_memo_from(l),
+            });
+        }
+    }
     let so_id = crate::scm::so_save(db, &mut so)?;
     let n = db.conn().execute(
         "UPDATE quotation SET status='converted' WHERE id=?1 AND status='approved'",
@@ -271,6 +676,11 @@ pub fn quo_to_order(db: &Db, id: i64, who: &str) -> DbResult<i64> {
     // 单据链：报价 → 销售订单（供单据链面板追溯上游）
     crate::docflow::link_add(db, "quote", id, "so", so_id, "报价转订单")?;
     Ok(so_id)
+}
+
+/// 把明细行的「规格 / 折合 / 工艺 / 备注」拼成订单行备注（转单时保真带过去）。
+fn quo_line_memo_from(l: &QuotationLine) -> String {
+    quo_line_print_memo(l)
 }
 
 /// 报价单 vs 实际结算对账（按月）：每张报价单一行，已转订单的带上「实际单价」，
@@ -309,27 +719,9 @@ pub fn quo_reconcile(db: &Db, period: Period) -> DbResult<Vec<QuoReconcile>> {
     let quotes = quo_list(db, period)?;
     let mut out: Vec<QuoReconcile> = Vec::with_capacity(quotes.len());
     for q in quotes {
-        let quo_amount = (q.qty * q.unit_price).round2();
-        let mut row = QuoReconcile {
-            quo_id: q.id,
-            quo_no: q.no.clone(),
-            quo_date: q.date.format("%Y-%m-%d").to_string(),
-            customer_code: q.customer_code.clone(),
-            customer_name: q.customer_name.clone(),
-            item_code: q.item_code.clone(),
-            item_name: q.item_name.clone(),
-            quo_qty: q.qty,
-            quo_price: q.unit_price,
-            quo_amount,
-            so_id: 0,
-            so_no: String::new(),
-            so_status: String::new(),
-            so_qty: Money::ZERO,
-            so_price: Money::ZERO,
-            so_amount: Money::ZERO,
-            diff: Money::ZERO,
-            diff_amount: Money::ZERO,
-        };
+        // 取下游订单（若有）
+        let mut order_lines: Vec<crate::scm::SoLine> = Vec::new();
+        let mut so_head: Option<(i64, String, String)> = None;
         if q.status == "converted" {
             let so_id: Option<i64> = db
                 .conn()
@@ -342,20 +734,74 @@ pub fn quo_reconcile(db: &Db, period: Period) -> DbResult<Vec<QuoReconcile>> {
                 .optional()?;
             if let Some(so_id) = so_id {
                 if let Some(so) = crate::scm::so_get(db, so_id)? {
-                    if let Some(line) = so.lines.first() {
-                        row.so_id = so.id;
-                        row.so_no = so.no.clone();
-                        row.so_status = so.status.label().to_string();
-                        row.so_qty = line.qty_ordered;
-                        row.so_price = line.unit_price;
-                        row.so_amount = line.amount;
-                        row.diff = line.unit_price - q.unit_price;
-                        row.diff_amount = line.amount - quo_amount;
-                    }
+                    so_head = Some((so.id, so.no.clone(), so.status.label().to_string()));
+                    order_lines = so.lines.clone();
                 }
             }
         }
-        out.push(row);
+        // 报价侧行：优先用明细行；无明细（历史单行单）时用首行兜底
+        let quo_lines_own: Vec<(String, String, Money, Money, Money)> = if q.lines.is_empty() {
+            vec![(
+                q.item_code.clone(),
+                q.item_name.clone(),
+                q.qty,
+                q.unit_price,
+                (q.qty * q.unit_price).round2(),
+            )]
+        } else {
+            q.lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.item_code.clone(),
+                        l.item_name.clone(),
+                        l.qty,
+                        l.unit_price,
+                        l.amount,
+                    )
+                })
+                .collect()
+        };
+        for (item_code, item_name, qty, price, amount) in quo_lines_own {
+            let mut row = QuoReconcile {
+                quo_id: q.id,
+                quo_no: q.no.clone(),
+                quo_date: q.date.format("%Y-%m-%d").to_string(),
+                customer_code: q.customer_code.clone(),
+                customer_name: q.customer_name.clone(),
+                item_code,
+                item_name,
+                quo_qty: qty,
+                quo_price: price,
+                quo_amount: amount,
+                so_id: 0,
+                so_no: String::new(),
+                so_status: String::new(),
+                so_qty: Money::ZERO,
+                so_price: Money::ZERO,
+                so_amount: Money::ZERO,
+                diff: Money::ZERO,
+                diff_amount: Money::ZERO,
+            };
+            if let Some((so_id, so_no, so_status)) = &so_head {
+                row.so_id = *so_id;
+                row.so_no = so_no.clone();
+                row.so_status = so_status.clone();
+                // 按 item_code 匹配对应订单行；匹配不到再退回首行
+                let ol = order_lines
+                    .iter()
+                    .find(|l| l.item_code == row.item_code)
+                    .or_else(|| order_lines.first());
+                if let Some(line) = ol {
+                    row.so_qty = line.qty_ordered;
+                    row.so_price = line.unit_price;
+                    row.so_amount = line.amount;
+                    row.diff = line.unit_price - row.quo_price;
+                    row.diff_amount = line.amount - row.quo_amount;
+                }
+            }
+            out.push(row);
+        }
     }
     // 新单在前，与列表同序
     out.sort_by_key(|a| std::cmp::Reverse(a.quo_id));
@@ -1446,6 +1892,185 @@ mod tests {
         quo_approve(&db, id).unwrap();
         assert_eq!(quo_get(&db, id).unwrap().unwrap().status, "approved");
         assert_eq!(quo_list(&db, p).unwrap().len(), 1);
+    }
+
+    /// v62：报价单多行 + 税保真。两行、一行含税一行不含税，
+    /// 验证行级价税分离、单据汇总、转订单逐行带税（不再清零）。
+    #[test]
+    fn quotation_multi_line_keeps_tax_through_to_order() {
+        let db = mem();
+        let p = Period::new(2026, 2).unwrap();
+        let mut q = Quotation {
+            id: 0,
+            no: quo_next_no(&db, p).unwrap(),
+            period: p,
+            date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+            customer_code: "C09".into(),
+            customer_name: "客户九".into(),
+            status: "draft".into(),
+            prepared_by: "李四".into(),
+            round_to: m("0.01"),
+            lines: vec![
+                // 不含税：100 × 10 = 1000，税 13% = 130，合计 1130
+                QuotationLine {
+                    item_code: "140501".into(),
+                    item_name: "成品".into(),
+                    qty: m("10"),
+                    unit_price: m("100"),
+                    tax_rate: m("0.13"),
+                    tax_incl: false,
+                    ..Default::default()
+                },
+                // 含税：含税合计 226，税 = 226×0.13/1.13 = 26.00，不含税 200
+                QuotationLine {
+                    item_code: "140502".into(),
+                    item_name: "半成品".into(),
+                    qty: m("2"),
+                    unit_price: m("113"),
+                    tax_rate: m("0.13"),
+                    tax_incl: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let id = quo_save(&db, &mut q).unwrap();
+        // 行级金额
+        assert_eq!(q.lines[0].amount, m("1000.00"));
+        assert_eq!(q.lines[0].tax_amount, m("130.00"));
+        assert_eq!(q.lines[0].total, m("1130.00"));
+        assert_eq!(q.lines[1].amount, m("200.00"), "含税 226 拆出不含税 200");
+        assert_eq!(q.lines[1].tax_amount, m("26.00"));
+        assert_eq!(q.lines[1].total, m("226.00"));
+        // 单据汇总
+        assert_eq!(q.total_amount, m("1200.00"));
+        assert_eq!(q.total_tax, m("156.00"));
+        assert_eq!(q.total_incl, m("1356.00"));
+        // 首行快照
+        assert_eq!(q.item_code, "140501");
+
+        // 落库读回一致（行数与金额都不丢）
+        let got = quo_get(&db, id).unwrap().unwrap();
+        assert_eq!(got.lines.len(), 2);
+        assert_eq!(got.lines[1].item_code, "140502");
+        assert!(got.lines[1].tax_incl, "含税标记要落库");
+        assert_eq!(got.total_incl, m("1356.00"));
+
+        // 审批 → 转订单：逐行带税，tax_rate/tax_amount 不再清零
+        quo_approve(&db, id).unwrap();
+        let so_id = quo_to_order(&db, id, "李四").unwrap();
+        let so = crate::scm::so_get(&db, so_id).unwrap().unwrap();
+        assert_eq!(so.lines.len(), 2, "转订单应逐行生成");
+        let l0 = so.lines.iter().find(|l| l.item_code == "140501").unwrap();
+        assert_eq!(l0.tax_rate, m("0.13"));
+        assert_eq!(l0.tax_amount, m("130.00"));
+        assert_eq!(l0.amount, m("1000.00"));
+        let l1 = so.lines.iter().find(|l| l.item_code == "140502").unwrap();
+        assert_eq!(l1.tax_amount, m("26.00"), "含税行的税额也要带进订单");
+    }
+
+    /// v62：报价单单据级取整（抹零）。1 元步长向下 → 价税合计抹到整元，差额并入税额。
+    #[test]
+    fn quotation_round_mode_folds_into_tax_and_stays_balanced() {
+        let db = mem();
+        let p = Period::new(2026, 3).unwrap();
+        let mut q = Quotation {
+            id: 0,
+            no: quo_next_no(&db, p).unwrap(),
+            period: p,
+            date: NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+            customer_code: "C10".into(),
+            customer_name: "客户十".into(),
+            status: "draft".into(),
+            round_mode: "down".into(),
+            round_to: m("1"),
+            lines: vec![QuotationLine {
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                qty: m("3"),
+                unit_price: m("33.33"),
+                tax_rate: m("0.13"),
+                tax_incl: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // 3×33.33=99.99，税 13% = 13.00（99.99×0.13=12.9987→13.00），合计 112.99
+        // 向下取整到 1 元 → 112.00，差额 -0.99 并入税额
+        quo_save(&db, &mut q).unwrap();
+        assert_eq!(q.total_incl, m("112.00"), "价税合计抹到整元");
+        // 恒等式：不含税 + 税额 == 价税合计
+        assert_eq!(
+            q.total_amount + q.total_tax,
+            q.total_incl,
+            "取整后 不含税+税额 必须仍等于价税合计"
+        );
+    }
+
+    /// v62：生命周期 —— 草稿可改/可删；已审批不可改不可删、可作废；任意态可复制成新草稿。
+    #[test]
+    fn quotation_lifecycle_update_delete_cancel_copy() {
+        let db = mem();
+        let p = Period::new(2026, 4).unwrap();
+        let mk = |db: &Db| -> i64 {
+            let mut q = Quotation {
+                id: 0,
+                no: quo_next_no(db, p).unwrap(),
+                period: p,
+                date: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+                customer_code: "C11".into(),
+                customer_name: "客户十一".into(),
+                status: "draft".into(),
+                round_to: m("0.01"),
+                lines: vec![QuotationLine {
+                    item_code: "140501".into(),
+                    qty: m("1"),
+                    unit_price: m("10"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            quo_save(db, &mut q).unwrap()
+        };
+        // 草稿可改
+        let id = mk(&db);
+        let mut q = quo_get(&db, id).unwrap().unwrap();
+        q.lines[0].unit_price = m("12");
+        quo_update(&db, &mut q, "u").unwrap();
+        assert_eq!(
+            quo_get(&db, id).unwrap().unwrap().lines[0].unit_price,
+            m("12")
+        );
+        // 草稿可删
+        quo_delete(&db, id, "u").unwrap();
+        assert!(quo_get(&db, id).unwrap().is_none());
+
+        // 审批后不可改、不可删
+        let id2 = mk(&db);
+        quo_approve(&db, id2).unwrap();
+        let mut q2 = quo_get(&db, id2).unwrap().unwrap();
+        q2.lines[0].unit_price = m("13");
+        assert!(quo_update(&db, &mut q2, "u").is_err(), "已审批不能改");
+        assert!(quo_delete(&db, id2, "u").is_err(), "已审批不能删");
+        // 已审批可作废
+        quo_cancel(&db, id2, "客户取消", "u").unwrap();
+        assert_eq!(quo_get(&db, id2).unwrap().unwrap().status, "cancelled");
+
+        // 复制：从已作废单复制出新草稿，原单不动
+        let new_id = quo_copy(&db, id2, "u").unwrap();
+        let copied = quo_get(&db, new_id).unwrap().unwrap();
+        assert_eq!(copied.status, "draft");
+        assert_ne!(
+            copied.no,
+            quo_get(&db, id2).unwrap().unwrap().no,
+            "复制要新单号"
+        );
+        assert_eq!(copied.lines.len(), 1);
+        assert_eq!(
+            quo_get(&db, id2).unwrap().unwrap().status,
+            "cancelled",
+            "原单仍是作废"
+        );
     }
 
     #[test]

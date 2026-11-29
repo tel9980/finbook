@@ -2154,15 +2154,51 @@ const MUT = [
   {
     name: "99 没填单价也不按价目表算（存进去是 0）",
     file: "crates/finweb/src/handlers/sales.rs",
-    from: "    if req.unit_price.is_zero() && (!req.spec.trim().is_empty() || !req.calc_unit.trim().is_empty())\n    {",
+    from: "    if l.unit_price.is_zero() && (!l.spec.trim().is_empty() || !l.calc_unit.trim().is_empty()) {",
     to: "    if false {",
     cmd: ["test", "-p", "finweb", "--test", "api", "quotation_price_comes_from_price_list_and_stays"],
+  },
+  // v1.8.132 报价单多行 + 税保真 + 生命周期：五个错法，每一笔都直接错钱或丢承诺
+  {
+    name: "349 报价单含税行税额算成不含税（226 变 200）",
+    file: "crates/findb/src/sales.rs",
+    from: "        let tax = (gross * rate)\n            .checked_div(denom)\n            .map(|x| x.round2())",
+    to: "        let tax = gross.checked_div(denom).map(|x| x.round2())",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_multi_line_keeps_tax_through_to_order"],
+  },
+  {
+    name: "350 转订单把报价行的税清零（含税报价变不含税订单）",
+    file: "crates/findb/src/sales.rs",
+    from: "                tax_rate: l.tax_rate,\n                amount: l.amount,\n                tax_amount: l.tax_amount,",
+    to: "                tax_rate: Money::ZERO,\n                amount: l.amount,\n                tax_amount: Money::ZERO,",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_multi_line_keeps_tax_through_to_order"],
+  },
+  {
+    name: "351 报价单抹零后不把差额并回税额（不含税+税额≠合计）",
+    file: "crates/findb/src/sales.rs",
+    from: "        tax += rounded - incl;",
+    to: "        let _ = rounded;",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_round_mode_folds_into_tax_and_stays_balanced"],
+  },
+  {
+    name: "352 已审批的报价单也能改（改价不留痕）",
+    file: "crates/findb/src/sales.rs",
+    from: "    if cur.status != \"draft\" {",
+    to: "    if false {",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_lifecycle_update_delete_cancel_copy"],
+  },
+  {
+    name: "353 复制报价单沿用原单号（两张同号单）",
+    file: "crates/findb/src/sales.rs",
+    from: "    q.no = quo_next_no(db, src.period)?;",
+    to: "    q.no = src.no.clone();",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_lifecycle_update_delete_cancel_copy"],
   },
   {
     name: "100 报价单不留折算快照（客户问『这价怎么来的』答不出）",
     file: "crates/finweb/src/handlers/sales.rs",
-    from: "        req.calc_qty = p.calc_qty.fmt_qty();",
-    to: "        req.calc_qty = String::new();",
+    from: "        l.calc_qty = p.calc_qty.fmt_qty();",
+    to: "        l.calc_qty = String::new();",
     cmd: ["test", "-p", "finweb", "--test", "api", "quotation_price_comes_from_price_list_and_stays"],
   },
   // v1.8.97 批量调价：四个错法，用户都会当场踩到
@@ -2247,15 +2283,15 @@ const MUT = [
   {
     name: "111 报价对账单价差算反（实际减报价写反）",
     file: "crates/findb/src/sales.rs",
-    from: "row.diff = line.unit_price - q.unit_price;",
-    to: "row.diff = q.unit_price - line.unit_price;",
+    from: "                    row.diff = line.unit_price - row.quo_price;",
+    to: "                    row.diff = row.quo_price - line.unit_price;",
     cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_reconcile_flags_price_drift"],
   },
   {
     name: "112 报价对账金额差误用单价差",
     file: "crates/findb/src/sales.rs",
-    from: "row.diff_amount = line.amount - quo_amount;",
-    to: "row.diff_amount = line.unit_price - q.unit_price;",
+    from: "                    row.diff_amount = line.amount - row.quo_amount;",
+    to: "                    row.diff_amount = line.unit_price - row.quo_price;",
     cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_reconcile_flags_price_drift"],
   },
   {
@@ -3117,7 +3153,10 @@ if (!process.argv.includes("--list")) {
 if (process.argv.includes("--list")) {
   // 带上分片时输出该分片的清单：这样「分片是否覆盖全、是否互斥」可以被机械验证，
   // 而不是靠肉眼看取模对不对。
-  process.stdout.write(JSON.stringify({ cases: RUN }, null, 1));
+  // 必须用同步写：管道上的 process.stdout.write 是异步的，紧跟 process.exit(0)
+  // 会把还没冲出去的尾巴截掉 —— 清单越长越容易踩（v1.8.132 加到 354 条时
+  // check-ci 就收到了半截 JSON，报 "Unexpected end of JSON input"）。
+  require("fs").writeSync(1, JSON.stringify({ cases: RUN }, null, 1));
   process.exit(0);
 }
 

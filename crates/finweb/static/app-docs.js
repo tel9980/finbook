@@ -272,9 +272,15 @@ async function viewPoDoc(main) {
 
 async function viewSoDoc(main) {
   const period = encodeURIComponent(state.current || "");
+  const QUO_STATUS = { draft: "草稿", approved: "已审批", converted: "已转订单", cancelled: "已作废" };
   const table = (rows) => rows.length
-    ? `<table class="grid"><thead><tr><th style="width:26px"><input type="checkbox" id="quo-chkall" title="全选" /></th><th>单号</th><th>客户</th><th>存货</th><th>数量</th><th>单价</th><th>状态</th><th></th></tr></thead>
-      <tbody>${rows.map((r) => `<tr><td><input type="checkbox" class="quo-chk" value="${r.id}" /></td><td>${esc(r.no)}</td><td>${esc(r.customer_name)}</td><td>${esc(r.item_name)}</td><td class="num">${esc(r.qty)}</td><td class="num">${esc(r.unit_price)}</td><td>${esc(({ draft: "草稿", approved: "已审批", converted: "已转订单", cancelled: "已作废" })[r.status] || r.status)}<span data-wftag="quotation:${r.id}"></span></td><td class="row-actions"><button class="btn ghost sm" data-quo-print="${r.id}">打印</button>${r.status === "draft" ? `<button class="btn ghost sm" data-quo-approve="${r.id}">审批</button>` : ""}${r.status === "approved" ? `<button class="btn ghost sm" data-quo-toorder="${r.id}">转订单</button>` : ""}${r.status === "converted" ? `<span class="tag ok">已转订单</span>` : ""}</td></tr>`).join("")}</tbody></table>`
+    ? `<table class="grid"><thead><tr><th style="width:26px"><input type="checkbox" id="quo-chkall" title="全选" /></th><th>单号</th><th>客户</th><th>明细</th><th class="num">不含税</th><th class="num">税额</th><th class="num">价税合计</th><th>有效期</th><th>状态</th><th></th></tr></thead>
+      <tbody>${rows.map((r) => {
+        const n = (r.lines || []).length;
+        const first = (r.lines || [])[0];
+        const brief = n > 1 ? `${esc(first ? first.item_name || first.item_code : "")} 等 <b>${n}</b> 项` : esc(first ? (first.item_name || first.item_code) : (r.item_name || r.item_code));
+        return `<tr><td><input type="checkbox" class="quo-chk" value="${r.id}" /></td><td>${esc(r.no)}</td><td>${esc(r.customer_name)}</td><td>${brief}</td><td class="num">${esc(fmtMoney(r.total_amount))}</td><td class="num">${esc(fmtMoney(r.total_tax))}</td><td class="num"><b>${esc(fmtMoney(r.total_incl))}</b></td><td>${r.valid_until ? esc(r.valid_until) : `<span class="muted">长期</span>`}</td><td>${esc(QUO_STATUS[r.status] || r.status)}<span data-wftag="quotation:${r.id}"></span></td><td class="row-actions"><button class="btn ghost sm" data-quo-print="${r.id}">打印</button>${r.status === "draft" ? `<button class="btn ghost sm" data-quo-edit="${r.id}">编辑</button><button class="btn ghost sm" data-quo-approve="${r.id}">审批</button><button class="btn ghost sm" data-quo-del="${r.id}">删除</button>` : ""}${r.status === "approved" ? `<button class="btn ghost sm" data-quo-toorder="${r.id}">转订单</button>` : ""}${(r.status === "draft" || r.status === "approved") ? `<button class="btn ghost sm" data-quo-cancel="${r.id}">作废</button>` : ""}${r.status !== "cancelled" ? `<button class="btn ghost sm" data-quo-copy="${r.id}" title="复制成新草稿（改价另开新版本，原单留痕）">复制</button>` : ""}${r.status === "converted" ? `<span class="tag ok">已转订单</span>` : ""}</td></tr>`;
+      }).join("")}</tbody></table>`
     : `<div class="muted">暂无报价单</div>`;
   const soTrack = (rows) => rows.length
     ? `<table class="grid"><thead><tr><th>订单号</th><th>客户</th><th>订单数量</th><th>发货数量</th><th>执行率</th></tr></thead>
@@ -282,20 +288,7 @@ async function viewSoDoc(main) {
     : `<div class="muted">暂无销售订单</div>`;
 
   main.innerHTML = `<h2>销售单据</h2>
-    <div class="toolbar">
-      <label>客户 <input id="sd-cust" style="width:110px" /></label>
-      <label>存货 <input id="sd-item" style="width:130px" /></label>
-      <label>规格 <input id="sd-spec" style="width:110px" placeholder="1250*250*3" /></label>
-      <label>口径 <input id="sd-cunit" style="width:52px" placeholder="㎡" /></label>
-      <label>工艺 <input id="sd-proc" style="width:88px" placeholder="硬质氧化" /></label>
-      <label>数量 <input id="sd-qty" style="width:70px" /></label>
-      <label>单价 <input id="sd-price" style="width:80px" /></label>
-      <span id="sd-price-history" class="muted" style="font-size:12px" title="该客户买该物料的历史成交参考"></span>
-      <button class="btn ghost sm" id="sd-line" title="按价目表算这一行：规格折成计价数量、按数量挑档、不足起步价兜底">按价目表算</button>
-      <button class="btn ghost sm" id="sd-quote" title="按「加工费规则」算价：面积×单价，不足最低收费兜底，加急另加">按规则报价</button>
-      <button class="btn primary" id="sd-save">保存报价单</button>
-    </div>
-    <div id="sd-price-warn" class="muted" style="margin-top:6px"></div>
+    <div id="quo-editor"></div>
     <div class="toolbar">
       <label>销售订单ID <input id="sd-soid" style="width:80px" /></label>
       <label>数量/金额 <input id="sd-amt" style="width:100px" /></label>
@@ -355,6 +348,22 @@ async function viewSoDoc(main) {
         try { const r = await api(`/sales/quote/${b.dataset.quoApprove}/approve`, { method: "POST" }); toast(r && r.pending ? `已审批 → 下一节点：${r.pending}` : "已审批", "ok"); load(); } catch (e) { toast(e.message, "err"); }
       });
       fillWfTags($("#sd-list"));
+      $all("[data-quo-edit]").forEach((b) => b.onclick = () => {
+        const row = (r.rows || []).find((x) => String(x.id) === b.dataset.quoEdit);
+        if (row) openQuoEditor(row);
+      });
+      $all("[data-quo-del]").forEach((b) => b.onclick = async () => {
+        if (!(await confirmDialog("删除该报价单？草稿删除后不可恢复", true))) return;
+        try { await api(`/sales/quote/${b.dataset.quoDel}`, { method: "DELETE" }); toast("已删除", "ok"); load(); } catch (e) { toast(e.message, "err"); }
+      });
+      $all("[data-quo-cancel]").forEach((b) => b.onclick = async () => {
+        const reason = await reasonDialog("作废报价单", "作废后原单保留、不能再转订单。填个原因，事后查得出来：", "如：客户取消订单 / 报错价重开");
+        if (reason === null) return;
+        try { await postJson(`/sales/quote/${b.dataset.quoCancel}/cancel`, { reason }); toast("已作废", "ok"); load(); } catch (e) { toast(e.message, "err"); }
+      });
+      $all("[data-quo-copy]").forEach((b) => b.onclick = async () => {
+        try { const r2 = await postJson(`/sales/quote/${b.dataset.quoCopy}/copy`, {}); toast(`已复制为草稿 #${r2.id}，请在上面编辑器改价`, "ok"); load(); } catch (e) { toast(e.message, "err"); }
+      });
       $all("[data-quo-print]").forEach((b) => b.onclick = () => window.open(`/api/sales/quote/print-form?ids=${b.dataset.quoPrint}`, "_blank"));
       if ($("#quo-chkall")) $("#quo-chkall").onclick = (e) => { $all(".quo-chk").forEach((c) => { c.checked = e.target.checked; }); };
       $("#quo-print").onclick = () => runPrint("/api/sales/quote/print-form", ".quo-chk", "order", PRINT_QUOTE_FIELDS);
@@ -396,84 +405,152 @@ async function viewSoDoc(main) {
   $("#so-new").onclick = () => openOrderEditor("so", main, null);
   $("#sn-reload").addEventListener("click", snLoad);
   snLoad();
-  // 历史成交参考价：客户 + 物料都填了就拉一下「上次成交 / 历史最低」，纯提示、不拦单。
-  const refreshPriceHistory = async () => {
-    const el = $("#sd-price-history");
+  // ---------------- 报价单多行编辑器（v62） ----------------
+  // 现实里客户一张询价单有 5~20 行、每行规格/口径不同、还要带税和取整。
+  // 这里把报价单从「单行」升级成「多行明细」：金额与税以**服务端**为准
+  // （quo_save 里 line_split / apply_round 重算），前端只做即时预览（标「约」），
+  // 存完再用服务端返回的合计覆盖显示——钱只认一个实现，界面绝不自己拍板。
+  const QUO_EMPTY = () => ({
+    id: 0, no: "", period: ymm(state.current || ""), date: today(),
+    customer_code: "", customer_name: "", memo: "", valid_until: "",
+    round_mode: "", round_to: "0.01", status: "draft", lines: [],
+  });
+  let quo = QUO_EMPTY();
+  const numv = (v) => Number(String(v == null ? 0 : v).replace(/,/g, "")) || 0;
+  const calcLine = (l) => {
+    const qty = numv(l.qty), price = numv(l.unit_price), rate = numv(l.tax_rate) / 100;
+    const gross = Math.round(qty * price * 100) / 100;
+    let amount, tax, total;
+    if (!rate) { amount = gross; tax = 0; total = gross; }
+    else if (l.tax_incl) { total = gross; tax = Math.round(gross * rate / (1 + rate) * 100) / 100; amount = Math.round((gross - tax) * 100) / 100; }
+    else { amount = gross; tax = Math.round(amount * rate * 100) / 100; total = Math.round((amount + tax) * 100) / 100; }
+    return { amount, tax, total };
+  };
+  const quoRowHtml = (l, i) => {
+    const c = calcLine(l);
+    return `<tr>
+      <td><input data-qf="item_code" data-i="${i}" value="${esc(l.item_code || "")}" style="width:88px" placeholder="物料编码" /></td>
+      <td><input data-qf="item_name" data-i="${i}" value="${esc(l.item_name || "")}" style="width:96px" placeholder="名称" /></td>
+      <td><input data-qf="spec" data-i="${i}" value="${esc(l.spec || "")}" style="width:96px" placeholder="1250*250*3" /></td>
+      <td><input data-qf="calc_unit" data-i="${i}" value="${esc(l.calc_unit || "")}" style="width:44px" placeholder="㎡" /></td>
+      <td><input data-qf="process" data-i="${i}" value="${esc(l.process || "")}" style="width:78px" placeholder="工艺" /></td>
+      <td><input data-qf="qty" data-i="${i}" value="${esc(l.qty || "")}" style="width:60px" class="num" /></td>
+      <td><input data-qf="unit_price" data-i="${i}" value="${esc(l.unit_price || "")}" style="width:70px" class="num" /></td>
+      <td><input data-qf="tax_rate" data-i="${i}" value="${esc(l.tax_rate || "")}" style="width:48px" class="num" title="税率%，如 13" /></td>
+      <td style="text-align:center"><input type="checkbox" data-qf="tax_incl" data-i="${i}" ${l.tax_incl ? "checked" : ""} title="勾=单价含税" /></td>
+      <td class="num">${fmtMoney(c.amount)}</td>
+      <td class="num">${fmtMoney(c.tax)}</td>
+      <td class="num"><b>${fmtMoney(c.total)}</b></td>
+      <td class="row-actions"><button class="btn ghost sm" data-quo-calc="${i}">算价</button><button class="btn ghost sm" data-quo-rowdel="${i}">删</button></td>
+    </tr>`;
+  };
+  const renderQuoEditor = () => {
+    const el = $("#quo-editor");
     if (!el) return;
-    const cust = $("#sd-cust").value.trim();
-    const item = $("#sd-item").value.trim();
-    if (!cust || !item) { el.textContent = ""; return; }
-    try {
-      const r = await api(`/sales/item-price-history?${new URLSearchParams({ customer: cust, item })}`);
-      el.textContent = r.found
-        ? `上次 ${fmtMoney(r.last_price)} · 最低 ${fmtMoney(r.min_price)}`
-        : "无成交历史";
-    } catch (e) { el.textContent = ""; }
+    const sum = quo.lines.reduce((a, l) => { const c = calcLine(l); a.amt += c.amount; a.tax += c.tax; a.tot += c.total; return a; }, { amt: 0, tax: 0, tot: 0 });
+    el.innerHTML = `<div class="panel" style="margin-top:8px">
+      <div style="display:flex;align-items:center;gap:8px"><h4 style="margin:0">${quo.id ? `编辑报价单 ${esc(quo.no)}` : "新建报价单"}</h4><span class="grow"></span><button class="btn ghost sm" id="quo-clear">清空</button><button class="btn primary sm" id="quo-save">${quo.id ? "保存修改" : "保存报价单"}</button></div>
+      <div class="toolbar" style="margin-top:8px">
+        <label>客户编码 <input id="quo-cust" style="width:100px" value="${esc(quo.customer_code || "")}" /></label>
+        <label>客户名称 <input id="quo-custname" style="width:130px" value="${esc(quo.customer_name || "")}" /></label>
+        <label>日期 <input id="quo-date" type="date" style="width:132px" value="${esc(quo.date || "")}" /></label>
+        <label>有效期至 <input id="quo-valid" type="date" style="width:132px" value="${esc(quo.valid_until || "")}" /></label>
+        <label>抹零 <select id="quo-round">${[["", "不取整"], ["down", "抹分/抹角(向下)"], ["round", "四舍五入"], ["up", "向上进"]].map(([v, t]) => `<option value="${v}" ${quo.round_mode === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+        <label>到 <input id="quo-roundto" style="width:60px" value="${esc(quo.round_to || "0.01")}" title="取整步长，如 1=抹到元、0.1=抹到角" /></label>
+        <label>备注 <input id="quo-memo" style="width:150px" value="${esc(quo.memo || "")}" /></label>
+      </div>
+      <div style="overflow-x:auto;margin-top:8px"><table class="grid"><thead><tr><th>存货</th><th>名称</th><th>规格</th><th>口径</th><th>工艺</th><th>数量</th><th>单价</th><th>税率%</th><th>含税</th><th class="num">金额(约)</th><th class="num">税额(约)</th><th class="num">合计(约)</th><th></th></tr></thead>
+      <tbody>${quo.lines.map((l, i) => quoRowHtml(l, i)).join("") || `<tr><td colspan="13" class="muted">还没有明细 —— 点下面「加一行」</td></tr>`}</tbody></table></div>
+      <div class="toolbar" style="margin-top:8px"><button class="btn ghost sm" id="quo-addrow">＋ 加一行</button><span class="grow"></span><span class="muted">不含税合计 <b>${fmtMoney(sum.amt)}</b> · 税额 <b>${fmtMoney(sum.tax)}</b> · 价税合计 <b>${fmtMoney(sum.tot)}</b>（以服务端为准）</span></div>
+      <div id="quo-warn" class="muted" style="margin-top:6px"></div>
+    </div>`;
+    // 行内输入回写
+    $all("[data-qf]", el).forEach((inp) => {
+      const i = parseInt(inp.dataset.i, 10);
+      const f = inp.dataset.qf;
+      const ev = inp.type === "checkbox" || inp.tagName === "SELECT" ? "change" : "input";
+      inp.addEventListener(ev, () => {
+        if (!quo.lines[i]) return;
+        quo.lines[i][f] = inp.type === "checkbox" ? inp.checked : inp.value.trim();
+        if (ev === "change") renderQuoEditor();
+      });
+    });
+    $all("[data-quo-rowdel]", el).forEach((b) => b.onclick = () => { quo.lines.splice(parseInt(b.dataset.quoRowdel, 10), 1); renderQuoEditor(); });
+    $all("[data-quo-calc]", el).forEach((b) => b.onclick = async () => {
+      const i = parseInt(b.dataset.quoCalc, 10);
+      const l = quo.lines[i];
+      if (!l) return;
+      if (!l.item_code) { toast("这一行先填物料编码", "err"); return; }
+      try {
+        const qs = new URLSearchParams({ item: l.item_code, qty: l.qty || "0" });
+        if (quo.customer_code) qs.set("customer", quo.customer_code);
+        if (l.spec) qs.set("spec", l.spec);
+        if (l.calc_unit) qs.set("calc_unit", l.calc_unit);
+        if (l.process) qs.set("process", l.process);
+        const p = await api(`/sales/quote/price?${qs.toString()}`);
+        l.unit_price = String(p.unit_price == null ? "" : p.unit_price).replace(/,/g, "");
+        l.calc_qty = p.calc_qty != null ? String(p.calc_qty) : l.calc_qty;
+        if (!l.calc_unit && p.calc_unit) l.calc_unit = p.calc_unit;
+        l.rule_id = p.rule_id || 0;
+        if (p.tax_rate != null) l.tax_rate = String(Number(p.tax_rate) * 100);
+        l.tax_incl = !!p.tax_incl;
+        if (p.round_mode) quo.round_mode = p.round_mode;
+        if (p.round_to) quo.round_to = String(p.round_to).replace(/,/g, "");
+        renderQuoEditor();
+        const el2 = $("#quo-warn");
+        if (el2) el2.innerHTML = linePriceHtml(p);
+        toast(`本行按价目表：单价 ${fmt(p.unit_price)} / ${p.stock_unit}，合计 ${fmt(p.total)}`, "ok");
+      } catch (e) { toast(e.message, "err"); }
+    });
+    $("#quo-addrow").onclick = () => { quo.lines.push({ item_code: "", item_name: "", spec: "", calc_unit: "", process: "", qty: "", unit_price: "", tax_rate: "", tax_incl: false, round_to: quo.round_to }); renderQuoEditor(); };
+    $("#quo-clear").onclick = () => { quo = QUO_EMPTY(); renderQuoEditor(); load(); };
+    $("#quo-round").onchange = () => { quo.round_mode = $("#quo-round").value; };
+    $("#quo-save").onclick = async () => {
+      quo.customer_code = $("#quo-cust").value.trim();
+      quo.customer_name = $("#quo-custname").value.trim() || quo.customer_code;
+      quo.date = $("#quo-date").value || today();
+      quo.valid_until = $("#quo-valid").value || "";
+      quo.round_mode = $("#quo-round").value;
+      quo.round_to = $("#quo-roundto").value.trim() || "0.01";
+      quo.memo = $("#quo-memo").value.trim();
+      const lines = quo.lines.filter((l) => l.item_code);
+      if (!lines.length) { toast("至少一行要有物料编码", "err"); return; }
+      if (!quo.customer_code) { toast("先填客户编码", "err"); return; }
+      const payload = { ...quo, lines };
+      try {
+        const r = quo.id
+          ? await api(`/sales/quote/${quo.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+          : await postJson("/sales/quote", payload);
+        toast(r && r.price_warn ? "已保存，但有的行和价目表对不上（见下方提示）" : "已保存报价单", "ok");
+        const warn = r && r.price_warn;
+        quo = QUO_EMPTY();
+        await load();
+        if (warn) { const el2 = $("#quo-warn"); if (el2) el2.innerHTML = `<span style="color:var(--warn)">⚠ ${esc(warn)}</span>`; }
+      } catch (e) { toast(e.message, "err"); }
+    };
   };
-  $("#sd-cust").addEventListener("blur", refreshPriceHistory);
-  $("#sd-item").addEventListener("blur", refreshPriceHistory);
-  // 加工费规则一键报价：计价口径在 findb::processfee（面积×单价 → 最低收费兜底 → 加急），
-  // 界面只负责把结果填进单价框，不自己算——同一套规则在网页、桌面各算一遍早晚差一分钱。
-  // 单价填「合计 / 数量」（保留 4 位），这样报价单金额正好等于规则算出来的合计；
-  // 低于最低收费时，这个单价会高于规则单价，这是有意的（那正是「最低收费」的意思）。
-  $("#sd-quote").addEventListener("click", async () => {
-    const item = $("#sd-item").value.trim();
-    const cust = $("#sd-cust").value.trim();
-    const qty = $("#sd-qty").value.trim();
-    if (!item) { toast("先填存货（物料）编码", "err"); return; }
-    const n = Number(qty || "0");
-    if (!(n > 0)) { toast("先填计价数量（面积/件数）", "err"); return; }
-    try {
-      const qs = new URLSearchParams({ item, qty, rush: $("#sd-rush") && $("#sd-rush").checked ? "1" : "0" });
-      if (cust) qs.set("customer", cust);
-      const r = await api(`/price-rules/quote?${qs.toString()}`);
-      const q = r.quote || r;
-      const num = (v) => Number(String(v == null ? 0 : v).replace(/,/g, ""));
-      const unit = (num(q.total) / n).toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
-      $("#sd-price").value = unit;
-      toast(`规则「${q.rule_name || "按规则"}」：${fmt(q.qty)} × ${fmt(q.unit_price)} = 基础价 ${fmt(q.base)}，最低收费补差 ${fmt(q.floor_extra)}，加急 ${fmt(q.rush_extra)}，合计 ${fmt(q.total)}`, "ok");
-    } catch (e) { toast(e.message, "err"); }
-  });
-  // 按价目表算一行：规格 → 折算成计价数量 → 按数量挑档 → 摊回「每库存单位」的单价。
-  // 后端 findb::processfee::price_for_line 算，界面不自己算（同一套规则两处实现早晚差一分钱）。
-  $("#sd-line").addEventListener("click", async () => {
-    const item = $("#sd-item").value.trim();
-    const qty = $("#sd-qty").value.trim();
-    if (!item) { toast("先填存货（物料）编码", "err"); return; }
-    if (!(Number(qty || "0") > 0)) { toast("先填数量", "err"); return; }
-    try {
-      const qs = new URLSearchParams({ item, qty });
-      const cust = $("#sd-cust").value.trim();
-      const spec = $("#sd-spec").value.trim();
-      const cunit = $("#sd-cunit").value.trim();
-      const proc = $("#sd-proc").value.trim();
-      if (cust) qs.set("customer", cust);
-      if (spec) qs.set("spec", spec);
-      if (cunit) qs.set("calc_unit", cunit);
-      if (proc) qs.set("process", proc);
-      const p = await api(`/sales/quote/price?${qs.toString()}`);
-      $("#sd-price").value = String(p.unit_price == null ? "" : p.unit_price).replace(/,/g, "");
-      const el = $("#sd-price-warn");
-      if (el) el.innerHTML = linePriceHtml(p);
-      toast(`按价目表算好：单价 ${fmt(p.unit_price)} / ${p.stock_unit}，合计 ${fmt(p.total)}`, "ok");
-    } catch (e) { toast(e.message, "err"); }
-  });
-  // 存完把「这单价和价目表对不对得上」摆出来。只提示、不拦单 ——
-  // 手工价有时是对的（老客户、一次性让价），系统不该替业务员拍板；
-  // 但 1.5 写成 15 这种错误得让人当场看见。
-  const showPriceCheck = (r) => {
-    const el = $("#sd-price-warn");
-    if (el) el.innerHTML = priceCheckHtml(r);
+  const openQuoEditor = (row) => {
+    if (row) {
+      quo = {
+        id: row.id, no: row.no, period: ymm(state.current || ""), date: row.date,
+        customer_code: row.customer_code, customer_name: row.customer_name,
+        memo: row.memo || "", valid_until: row.valid_until || "",
+        round_mode: row.round_mode || "", round_to: row.round_to || "0.01",
+        status: row.status, lines: (row.lines || []).map((l) => ({ ...l })),
+      };
+      if (!quo.lines.length && row.item_code) {
+        quo.lines = [{ item_code: row.item_code, item_name: row.item_name, spec: row.spec, calc_unit: row.calc_unit, process: row.process, qty: row.qty, unit_price: row.unit_price, tax_rate: "", tax_incl: false }];
+      }
+    } else {
+      quo = QUO_EMPTY();
+      quo.lines = [{ item_code: "", item_name: "", spec: "", calc_unit: "", process: "", qty: "", unit_price: "", tax_rate: "", tax_incl: false, round_to: "0.01" }];
+    }
+    renderQuoEditor();
+    const ed = $("#quo-editor");
+    if (ed) ed.scrollIntoView({ behavior: "smooth", block: "start" });
   };
-  $("#sd-save").addEventListener("click", async () => {
-    try {
-      const r = await postJson("/sales/quote", { id: 0, period: ymm(state.current || ""), date: today(), customer_code: $("#sd-cust").value.trim(), customer_name: $("#sd-cust").value.trim(), item_code: $("#sd-item").value.trim(), item_name: $("#sd-item").value.trim(), qty: $("#sd-qty").value.trim() || "0", unit_price: $("#sd-price").value.trim() || "0", status: "draft", prepared_by: "", memo: "", spec: $("#sd-spec").value.trim(), calc_unit: $("#sd-cunit").value.trim(), process: $("#sd-proc").value.trim() });
-      if (r && r.price_warn) toast("已保存，但这单价和价目表对不上（见下方提示）", "err"); else toast("已保存报价单", "ok");
-      $("#sd-qty").value=""; $("#sd-price").value=""; $("#sd-spec").value=""; $("#sd-cunit").value=""; $("#sd-proc").value="";
-      // 先等列表重画再写提示，否则 load() 把这块 DOM 换了、提示当场消失
-      const saved = r; await load(); showPriceCheck(saved);
-    } catch (e) { toast(e.message, "err"); }
-  });
+  openQuoEditor(null);
+
   const soid = () => parseInt($("#sd-soid").value.trim(), 10) || 0;
   const amt = () => $("#sd-amt").value.trim();
   const memo = () => $("#sd-memo").value.trim();

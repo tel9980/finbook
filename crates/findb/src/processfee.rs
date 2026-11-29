@@ -343,6 +343,23 @@ pub struct QuotePrice {
     pub effective_from: String,
     /// 给人看的一句话：折算过程 / 起步价补差 / 价还没生效
     pub note: String,
+    // ---- v62：把税与取整透出到报价单层（以前只返回一个 unit_price，税在这一步蒸发） ----
+    /// 税率（小数，0.13 = 13%）
+    pub tax_rate: Money,
+    /// 规则的单价是否含税
+    pub tax_incl: bool,
+    /// 不含税金额（整行）
+    pub amount_excl: Money,
+    /// 税额（整行）
+    pub tax: Money,
+    /// 价税合计（取整前）
+    pub amount_incl: Money,
+    /// 取整后应收（不取整时 = amount_incl）
+    pub rounded: Money,
+    /// 取整差额 = rounded − amount_incl
+    pub round_diff: Money,
+    pub round_mode: String,
+    pub round_to: Money,
 }
 
 /// 按价目表算一行报价单的价。`density` 只在按 kg 报、又走规格折算时用得上。
@@ -491,6 +508,15 @@ pub fn price_for_line(
         future: q.future,
         effective_from: q.effective_from.clone(),
         note,
+        tax_rate: q.tax_rate,
+        tax_incl: q.tax_incl,
+        amount_excl: q.amount_excl,
+        tax: q.tax,
+        amount_incl: q.amount_incl,
+        rounded: q.rounded,
+        round_diff: q.round_diff,
+        round_mode: q.round_mode.clone(),
+        round_to: q.round_to,
     })
 }
 

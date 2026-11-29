@@ -613,6 +613,12 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/sales/quote/:id/approve", post(approve_quotation))
         .route("/api/sales/quote/:id/to-order", post(convert_quotation))
         .route(
+            "/api/sales/quote/:id",
+            put(update_quotation).delete(delete_quotation),
+        )
+        .route("/api/sales/quote/:id/cancel", post(cancel_quotation))
+        .route("/api/sales/quote/:id/copy", post(copy_quotation))
+        .route(
             "/api/sales/quote/:id/price-check",
             get(check_quotation_price),
         )
@@ -2291,8 +2297,47 @@ fn quo_to_print(o: findb::sales::Quotation) -> findb::printform::OrderPrint {
         "cancelled" => "已作废",
         other => other,
     };
-    let memo = findb::sales::quo_print_memo(&o);
-    let amount = (o.qty * o.unit_price).round2();
+    let mut memo = findb::sales::quo_print_memo(&o);
+    if !o.valid_until.trim().is_empty() {
+        if !memo.is_empty() {
+            memo.push('；');
+        }
+        memo.push_str(&format!("有效期至 {}", o.valid_until.trim()));
+    }
+    // v62：一单多行。明细为空的历史单行单按首行兜底。
+    let rows: Vec<findb::printform::OrderPrintRow> = if o.lines.is_empty() {
+        let amount = (o.qty * o.unit_price).round2();
+        vec![findb::printform::OrderPrintRow {
+            code: o.item_code.clone(),
+            name: o.item_name.clone(),
+            qty: o.qty,
+            price: o.unit_price,
+            rate: fincore::Money::ZERO,
+            amount,
+            tax: fincore::Money::ZERO,
+            memo: String::new(),
+        }]
+    } else {
+        o.lines
+            .iter()
+            .map(|l| findb::printform::OrderPrintRow {
+                code: l.item_code.clone(),
+                name: l.item_name.clone(),
+                qty: l.qty,
+                price: l.unit_price,
+                rate: l.tax_rate,
+                amount: l.amount,
+                tax: l.tax_amount,
+                memo: findb::sales::quo_line_print_memo(l),
+            })
+            .collect()
+    };
+    // 合计：多行时用单据级汇总，单行历史单沿用 qty×price
+    let (amount_total, tax_total) = if o.lines.is_empty() {
+        ((o.qty * o.unit_price).round2(), fincore::Money::ZERO)
+    } else {
+        (o.total_amount, o.total_tax)
+    };
     findb::printform::OrderPrint {
         title: "报价单".to_string(),
         no: o.no,
@@ -2304,18 +2349,9 @@ fn quo_to_print(o: findb::sales::Quotation) -> findb::printform::OrderPrint {
         // 把「这个价怎么算出来的」放进单据级备注（默认字段里 memo 常开，规格/折合/工艺
         // 一打就带上，不依赖「行备注」那一列开没开）。
         memo,
-        rows: vec![findb::printform::OrderPrintRow {
-            code: o.item_code,
-            name: o.item_name,
-            qty: o.qty,
-            price: o.unit_price,
-            rate: fincore::Money::ZERO,
-            amount,
-            tax: fincore::Money::ZERO,
-            memo: String::new(),
-        }],
-        amount_total: amount,
-        tax_total: fincore::Money::ZERO,
+        rows,
+        amount_total,
+        tax_total,
     }
 }
 

@@ -602,6 +602,19 @@ impl ScmDeepView {
             status: "draft".to_string(),
             prepared_by: ctx.user().display_name.clone(),
             memo: self.quo_memo.clone(),
+            // 桌面端也落一行明细，让它在网页端的多行编辑器里能接着改（v62）
+            lines: vec![findb::sales::QuotationLine {
+                item_code: self.quo_item.clone(),
+                item_name: self
+                    .items
+                    .iter()
+                    .find(|i| **i == self.quo_item)
+                    .cloned()
+                    .unwrap_or_default(),
+                qty,
+                unit_price: Money::parse_or_zero(&self.quo_price),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         match findb::sales::quo_save(ctx.db(), &mut q) {

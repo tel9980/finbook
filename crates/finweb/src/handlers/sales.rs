@@ -434,7 +434,23 @@ pub(super) async fn list_quotation(
         .get("period")
         .and_then(|s| parse_period(s))
         .unwrap_or_else(|| current_period(&state, &user));
-    let rows = findb::sales::quo_list(db, period)?;
+    let mut rows = findb::sales::quo_list(db, period)?;
+    // 字段级价格权限：无「价格查看」者，单价/税率/金额/税额/合计服务端置零（数量保留）
+    if !user.user.can(Perm::PriceView) {
+        for q in &mut rows {
+            q.unit_price = Money::ZERO;
+            q.total_amount = Money::ZERO;
+            q.total_tax = Money::ZERO;
+            q.total_incl = Money::ZERO;
+            for l in &mut q.lines {
+                l.unit_price = Money::ZERO;
+                l.tax_rate = Money::ZERO;
+                l.amount = Money::ZERO;
+                l.tax_amount = Money::ZERO;
+                l.total = Money::ZERO;
+            }
+        }
+    }
     Ok(Json(serde_json::json!({ "rows": rows })))
 }
 
@@ -543,6 +559,49 @@ pub(super) async fn export_quo_reconcile(
     super::build_xlsx(&[sheet], &filename, "报价对账")
 }
 
+/// 逐行「缺价就按价目表算」：只填了规格/口径、没填单价的行，用价目表算出单价，
+/// 并把折算过程、税率、是否含税、取整口径整段抄进行快照。
+/// 行上的单价是**当时的承诺**：价目表以后怎么调，都不回头改这张单。
+///
+/// 新增与修改（`save_quotation` / `update_quotation`）走同一个函数 —— 两处各写一遍
+/// 早晚会走岔：曾经修改那条路忘了抄税率，改一次单税就没了。
+fn fill_line_from_price_list(
+    db: &findb::Db,
+    customer_code: &str,
+    l: &mut findb::sales::QuotationLine,
+) -> findb::DbResult<Option<findb::processfee::QuotePrice>> {
+    if l.unit_price.is_zero() && (!l.spec.trim().is_empty() || !l.calc_unit.trim().is_empty()) {
+        let p = findb::processfee::price_for_line(
+            db,
+            &l.item_code,
+            customer_code,
+            l.qty,
+            &l.spec,
+            &l.calc_unit,
+            &l.process,
+            fincore::Money::ZERO,
+        )?;
+        l.unit_price = p.unit_price;
+        l.calc_qty = p.calc_qty.fmt_qty();
+        if l.calc_unit.trim().is_empty() {
+            l.calc_unit = p.calc_unit.clone();
+        }
+        l.rule_id = p.rule_id;
+        // 税与取整：以前只回单价，税在这一步蒸发、转订单时清零
+        l.tax_rate = p.tax_rate;
+        l.tax_incl = p.tax_incl;
+        if l.round_mode.trim().is_empty() {
+            l.round_mode = p.round_mode.clone();
+        }
+        if l.round_to.is_zero() {
+            l.round_to = p.round_to;
+        }
+        // 算过价就把整份报价结果带回去：老接口的 price 字段靠它（前端拿它显示折算过程）
+        return Ok(Some(p));
+    }
+    Ok(None)
+}
+
 pub(super) async fn save_quotation(
     State(_state): State<Arc<WebState>>,
     user: CurrentUser,
@@ -556,63 +615,168 @@ pub(super) async fn save_quotation(
     if req.prepared_by.is_empty() {
         req.prepared_by = user.user.display_name.clone();
     }
-    // 只填了规格 / 口径、没填单价 → 按价目表算出来填上，并把折算过程抄进单子。
-    // 单子上的单价是**当时的承诺**：价目表以后怎么调，都不回头改这张单。
-    let mut price = None;
-    if req.unit_price.is_zero() && (!req.spec.trim().is_empty() || !req.calc_unit.trim().is_empty())
-    {
-        let p = findb::processfee::price_for_line(
-            db,
-            &req.item_code,
-            &req.customer_code,
-            req.qty,
-            &req.spec,
-            &req.calc_unit,
-            &req.process,
-            fincore::Money::ZERO,
-        )?;
-        req.unit_price = p.unit_price;
-        req.calc_qty = p.calc_qty.fmt_qty();
-        if req.calc_unit.trim().is_empty() {
-            req.calc_unit = p.calc_unit.clone();
+    // 老的单行录入（前端只填了首行、没传 lines）：先用首行字段兜底成一行，
+    // **必须放在逐行补价之前** —— 否则兜底那一行单价是 0，价目表就再也不会去算它。
+    if req.lines.is_empty() && !req.item_code.trim().is_empty() {
+        req.lines.push(findb::sales::QuotationLine {
+            item_code: req.item_code.clone(),
+            item_name: req.item_name.clone(),
+            spec: req.spec.clone(),
+            calc_unit: req.calc_unit.clone(),
+            process: req.process.clone(),
+            qty: req.qty,
+            calc_qty: req.calc_qty.clone(),
+            rule_id: req.rule_id,
+            unit_price: req.unit_price,
+            round_to: req.round_to,
+            ..Default::default()
+        });
+    }
+    // 首行的算价结果单独留一份：老接口的 price / price_check 只谈首行，
+    // 前端「折算过程」小卡片和既有调用方都还在读它。
+    let mut price: Option<findb::processfee::QuotePrice> = None;
+    for (i, l) in req.lines.iter_mut().enumerate() {
+        let got = fill_line_from_price_list(db, &req.customer_code, l)?;
+        if i == 0 {
+            price = got;
         }
-        req.rule_id = p.rule_id;
-        price = Some(p);
+    }
+    if req.lines.is_empty() {
+        return Err(AppError::bad_request(
+            "报价单至少要有 1 行明细 —— 先挑一个物料填数量",
+        ));
+    }
+    if req.round_to.is_zero() {
+        req.round_to = fincore::Money::parse_or_zero("0.01");
     }
     let id = findb::sales::quo_save(db, &mut req)?;
-    // 存完顺手对一下价目表：把 1.5 写成 15 是常事。但只提示、不拦单 ——
+    // 存完逐行对价目表：把 1.5 写成 15 是常事。只提示、不拦单 ——
     // 手工价有时是对的（老客户、一次性让价），系统不该替业务员拍板。
-    let check = findb::processfee::check_quote_price(
-        db,
-        &req.item_code,
-        &req.customer_code,
-        req.unit_price,
-        req.qty,
-    )
-    .ok();
-    let warn = match &check {
-        Some(c) if c.kind == "mismatch" => Some(format!(
-            "这单价和价目表对不上：价目表 {} 元/{}（折合每 {} {} 元），这单填 {} 元，差 {}",
-            c.rule_price.fmt_money(),
-            if c.rule_unit.is_empty() { "单位" } else { c.rule_unit.as_str() },
-            c.stock_unit,
-            c.per_unit.fmt_money(),
-            req.unit_price.fmt_money(),
-            c.diff.fmt_money()
-        )),
-        Some(c) if c.kind == "unit_unknown" => Some(format!(
-            "价目表这格是按 {} 记的（{} 元），但没录「1 {} = 多少 {}」，             没法换成每 {} 的价 —— 先去单价表补一条折算系数",
-            c.rule_unit, c.rule_price.fmt_money(), c.stock_unit, c.rule_unit, c.stock_unit
-        )),
-        _ => None,
+    let mut warns: Vec<String> = Vec::new();
+    for l in &req.lines {
+        let check = findb::processfee::check_quote_price(
+            db,
+            &l.item_code,
+            &req.customer_code,
+            l.unit_price,
+            l.qty,
+        )
+        .ok();
+        match &check {
+            Some(c) if c.kind == "mismatch" => warns.push(format!(
+                "【{}】单价对不上：价目表 {} 元/{}（折合每 {} {} 元），这行填 {} 元，差 {}",
+                if l.item_name.trim().is_empty() { l.item_code.as_str() } else { l.item_name.as_str() },
+                c.rule_price.fmt_money(),
+                if c.rule_unit.is_empty() { "单位" } else { c.rule_unit.as_str() },
+                c.stock_unit,
+                c.per_unit.fmt_money(),
+                l.unit_price.fmt_money(),
+                c.diff.fmt_money()
+            )),
+            Some(c) if c.kind == "unit_unknown" => warns.push(format!(
+                "【{}】价目表按 {} 记价（{} 元），但没录「1 {} = 多少 {}」，没法折成每 {} 的价 —— 先去单价表补一条折算系数",
+                if l.item_name.trim().is_empty() { l.item_code.as_str() } else { l.item_name.as_str() },
+                c.rule_unit, c.rule_price.fmt_money(), c.stock_unit, c.rule_unit, c.stock_unit
+            )),
+            _ => {}
+        }
+    }
+    let warn = if warns.is_empty() {
+        None
+    } else {
+        Some(warns.join("\n"))
     };
+    // 首行再对一次价目表（多行时只报首行的 kind，全量明细在 price_warn 里逐行列）
+    let price_check = req.lines.first().and_then(|l| {
+        findb::processfee::check_quote_price(
+            db,
+            &l.item_code,
+            &req.customer_code,
+            l.unit_price,
+            l.qty,
+        )
+        .ok()
+    });
     Ok(Json(serde_json::json!({
         "id": id,
         "no": req.no,
+        "lines": req.lines,
+        "line_count": req.lines.len(),
+        "total_amount": req.total_amount.fmt_money(),
+        "total_tax": req.total_tax.fmt_money(),
+        "total_incl": req.total_incl.fmt_money(),
         "price_warn": warn,
-        "price_check": check,
+        "price_check": price_check,
         "price": price,
     })))
+}
+
+/// 报价单改（仅草稿）。已审批/已转单的不能改 —— 报价是发出的承诺，
+/// 客户要求改价请用「复制」另开新版本，原单留痕。
+pub(super) async fn update_quotation(
+    State(_state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+    Json(mut req): Json<findb::sales::Quotation>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    let db = &user.db;
+    req.id = id;
+    // 缺价补算 + 税快照：与新增共用同一个函数，免得两处走岔
+    for l in req.lines.iter_mut() {
+        let _ = fill_line_from_price_list(db, &req.customer_code, l)?;
+    }
+    if req.round_to.is_zero() {
+        req.round_to = fincore::Money::parse_or_zero("0.01");
+    }
+    let id = findb::sales::quo_update(db, &mut req, user.username())?;
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "no": req.no,
+        "lines": req.lines,
+        "line_count": req.lines.len(),
+        "total_incl": req.total_incl.fmt_money(),
+    })))
+}
+
+/// 报价单删（仅草稿）。
+pub(super) async fn delete_quotation(
+    State(_state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    findb::sales::quo_delete(&user.db, id, user.username())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 报价单作废（draft / approved 可作废；已转订单不可作废）。
+pub(super) async fn cancel_quotation(
+    State(_state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    let reason = body
+        .as_ref()
+        .and_then(|b| b.get("reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    findb::sales::quo_cancel(&user.db, id, &reason, user.username())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 报价单复制成新草稿（任意状态可复制，供改价另开新版本）。
+pub(super) async fn copy_quotation(
+    State(_state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    let new_id = findb::sales::quo_copy(&user.db, id, user.username())?;
+    Ok(Json(json!({ "ok": true, "id": new_id })))
 }
 
 /// 预览一行报价：规格 / 口径 / 工艺档 / 数量都交给价目表去挑，回单价和折算过程。
@@ -948,12 +1112,17 @@ pub(super) async fn print_quotation_form(
         return Err(AppError::bad_request("没有可打印的报价单"));
     }
     let mut f = doc_fields_from_q(&q);
-    // 报价单不含税：没显式指定字段时，把税率/税额两列关掉（默认全开会打出 0% / 0.00），
-    // 行备注列也关掉——折算说明已放在单据级「备注」里，行备注本来就是空的。
+    // v62 起报价单带税：明细里真有税额（total_tax > 0）就默认把税率/税额两列打出来，
+    // 否则（历史不含税单）保持关掉，免得满纸 0% / 0.00。
+    // 调用方也可显式 `tax=1` / `tax=0` 强制开/关这两列。
     if !q.contains_key("fields") {
-        f.col_rate = false;
-        f.col_tax = false;
-        f.col_memo = false;
+        let has_tax = quotes.iter().any(|o| !o.tax_total.is_zero());
+        let want = q.get("tax").map(|s| s.as_str() == "1").unwrap_or(has_tax);
+        f.col_rate = want;
+        f.col_tax = want;
+        f.col_memo = quotes
+            .iter()
+            .any(|o| o.rows.iter().any(|r| !r.memo.trim().is_empty()));
     }
     // 字段级价格权限：无「价格查看」者，套打强制裁掉价格类列
     if !user.user.can(Perm::PriceView) {
