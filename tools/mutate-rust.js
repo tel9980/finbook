@@ -3019,9 +3019,40 @@ const SHARD = (() => {
 })();
 
 const PICKED = FILTER ? MUT.filter((m) => m.name.includes(FILTER)) : MUT;
-const RUN = SHARD
-  ? PICKED.filter((_, i) => i % SHARD.n === SHARD.idx - 1)
-  : PICKED;
+
+// 分片不再按「下标取模」切：那等于假设每条变异一样贵，而实际上差着 3 倍。
+// 一次变异的主要开销是「改完源码重编一遍 findb（或 finweb）」—— 改的是
+// processfee.rs（4500 行）、handlers.rs 这种大文件就慢，改一行小模块就快。
+// 取模按名字出现顺序均分，同一批大文件的变异很可能全落进同一片：
+// v1.8.131 的 shard 4 就这样跑满 45 分钟被 timeout-minutes 杀掉（结论 cancelled，
+// 看着像基础设施故障），而 shard 6 只用了 14 分钟。
+//
+// 改成按「代价」均衡：以文件字节数当权重，从重到轻贪心塞进当前最轻的那一片
+// （LPT 近似）。总开销不变，但最慢的那片降下来 —— 片与片的差距从 3 倍收到 1.2 倍。
+// 分配完全由（变异清单 + 文件大小 + 片数）决定，同一棵树重复跑结果一致。
+function shardBuckets(cases, n) {
+  const idx = cases.map((m, i) => ({ i, m, w: fileWeight(m.file) }));
+  idx.sort((a, b) => b.w - a.w || a.i - b.i);
+  const load = new Array(n).fill(0);
+  const buckets = Array.from({ length: n }, () => []);
+  for (const x of idx) {
+    let k = 0;
+    for (let j = 1; j < n; j++) if (load[j] < load[k]) k = j;
+    buckets[k].push(x);
+    load[k] += x.w;
+  }
+  // 片内按原顺序跑（大文件与小文件混着，编译缓存命中更稳，日志也更好对照清单）
+  return buckets.map((b) => b.sort((a, c) => a.i - c.i).map((x) => x.m));
+}
+function fileWeight(f) {
+  try {
+    return Math.max(1, fs.statSync(f).size);
+  } catch {
+    return 1;
+  }
+}
+
+const RUN = SHARD ? shardBuckets(PICKED, SHARD.n)[SHARD.idx - 1] : PICKED;
 if (RUN.length === 0) {
   // 空分片静默退出会被读成「全过了」，这比报错危险得多
   console.error(`本次没有变异可跑（过滤「${FILTER}」，分片 ${shardSpec || "无"}）—— 分片参数写错了？`);
@@ -3050,6 +3081,13 @@ function restoreFromLock() {
   }
 }
 if (!process.argv.includes("--list")) restoreFromLock();
+
+// 单条变异的上限：15 分钟。变异把代码改坏之后，最坏的形态不是「测试报红」而是
+// 「测试跑不完」—— 比如某个循环的边界被改掉，测试就在那里转到天荒地老。
+// 没有上限时它吃掉的是**整个分片的预算**（v1.8.131 的 shard 4 就这么被
+// timeout-minutes 从 40 分钟处直接杀掉，CI 结论是 cancelled，看着像基础设施故障，
+// 实际是一条变异挂着）。有上限之后这条变异会在这里被点名，分片还能把剩下几十条跑完。
+const CASE_TIMEOUT_MS = 15 * 60 * 1000;
 
 const backups = new Map();
 for (const m of RUN) if (!backups.has(m.file)) backups.set(m.file, fs.readFileSync(m.file, "utf8"));
@@ -3101,8 +3139,18 @@ try {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         maxBuffer: 64 * 1024 * 1024,
+        timeout: CASE_TIMEOUT_MS,
       });
     } catch (e) {
+      // 超时被杀：这条变异既没被拦下也没被放过，是「测试跑不完」——单独说清楚，
+      // 否则会掉进下面的「测试根本没跑」，让人以为只是命令写错了。
+      if (e.code === "ETIMEDOUT") {
+        bad++;
+        console.log(
+          `!! 单条变异超过 ${CASE_TIMEOUT_MS / 60000} 分钟被杀（测试可能死循环）  ${m.name}`,
+        );
+        continue;
+      }
       // `cargo` 不在 PATH（常见于直接 `node tools/mutate-rust.js` 而没先 export
       // PATH）会让每条变异都报「测试根本没跑」，看着像 58 条全废——直接说清楚。
       if (e.code === "ENOENT" || /ENOENT/.test(String(e.message || ""))) {

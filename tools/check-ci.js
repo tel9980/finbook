@@ -767,6 +767,53 @@ console.log(`mutate-rust：${rustList.cases.length} 条变异，全部仍能在�
     );
     bad++;
   }
+  // ── 变异分片的两条预算（放在这里而不是 YAML 解析分支里：那个分支没 js-yaml 就整块跳过）──
+  //
+  // ① 单片超时必须留余量。变异把代码改坏之后最坏的形态不是「报红」而是「跑不完」，
+  //    那时 job 被 timeout-minutes 杀掉，GitHub 的结论是 **cancelled**，和基础设施
+  //    抖动长得一模一样，没人会去查是不是某条变异挂住了（v1.8.131 的 shard 4 就是：
+  //    40 分钟预算、45 分钟处被杀）。
+  // ② 「片数」写在两处（matrix 列表与 `--shard i/N` 的分母），只改一处会让某几条
+  //    变异静默不跑，而 CI 依旧绿。
+  {
+    const ciSrc = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+    const block = (/\n  mutation:\n([\s\S]*?)\n  [a-z][a-z0-9-]*:\n/.exec(ciSrc) || [])[1] || "";
+    const tmo = Number((/timeout-minutes:\s*(\d+)/.exec(block) || [])[1] || 0);
+    if (!(tmo >= 55)) {
+      console.log(
+        `FAIL mutation job 的超时只有 ${tmo || "未设置"} 分钟 —— 单片跑满时会被杀成 cancelled，` +
+          "\n     看着像基础设施故障，实际是预算不够。至少 55 分钟（约 45 条 + 挂住一条的余量）。"
+      );
+      bad++;
+    }
+    const list = (/shard:\s*\[([\d,\s]+)\]/.exec(block) || [])[1] || "";
+    const denom = Number((/--shard\s+\$\{\{\s*matrix\.shard\s*\}\}\/(\d+)/.exec(block) || [])[1] || 0);
+    const shards = list ? list.split(",").map((x) => Number(x.trim())).filter(Boolean) : [];
+    const want = Array.from({ length: denom }, (_, i) => i + 1);
+    if (!shards.length || !denom || shards.join(",") !== want.join(",")) {
+      console.log(
+        `FAIL 变异分片对不上：matrix.shard=[${shards.join(",")}]（${shards.length} 片），` +
+          `run 里写的是 --shard .../${denom || "缺"}` +
+          "\n     两处必须同为 1..N —— 分母改大有些下标永远轮不到，改小则重复跑，" +
+          "\n     而 CI 依旧是绿的。"
+      );
+      bad++;
+    }
+  }
+  // 等待窗口必须够长：窗口太短时 CI 只是「还没跑完」，Release 却判超时拒绝发布，
+  // 而 tag 是一次性的 —— 整次发版作废，产物一件不出。v1.8.131 第一次就是这样：
+  // CI 里 15 个 job 全绿、shard 4 跑到 45 分钟被自己的 timeout 杀掉，Release 在
+  // 40 分钟处报「等待 CI 超时，拒绝发布」。窗口留 90 分钟（180 × 30s）。
+  const loop = /for i in \$\(seq 1 (\d+)\); do[\s\S]{0,4000}?等待 CI 超时/.exec(relSrc);
+  const tries = loop ? Number(loop[1]) : 0;
+  if (tries < 180) {
+    console.log(
+      `FAIL release.yml 等待 CI 的窗口只有 ${tries ? tries * 30 / 60 : "?"} 分钟（seq 1 ${tries || "?"} × 30s）—— ` +
+        "\n     CI 慢于这个窗口时 Release 会判「等待超时，拒绝发布」，tag 直接作废。" +
+        "\n     变异分片最慢的那片见过 45 分钟，窗口至少 90 分钟（180 × 30s）。"
+    );
+    bad++;
+  }
   console.log("发版门禁：等同一 SHA 的 CI 全绿，不重复跑 cargo test");
 }
 

@@ -50,17 +50,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for i in $(seq 1 80); do
+          # 窗口 90 分钟（180 × 30s）。原来是 40 分钟（80 次），v1.8.131 第一次
+          # 就是被这个窗口挡下的：CI 本身没红，只是没跑完 —— 6 路变异分片里最慢
+          # 的那片要 20 分钟，加上排队与冷缓存，整条 CI 见到过 42 分钟。窗口不够
+          # 的结果不是"等一会儿再发"，而是这次 tag 直接作废（发布产物一件都没出）。
+          # 超时仍然拒绝发布，只是把"没跑完"和"跑挂了"分开：没跑完就多等。
+          for i in $(seq 1 180); do
             run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&per_page=1")
             count=$(echo "$run" | jq '.workflow_runs | length')
             if [ "$count" -eq 0 ]; then
-              echo "尚未找到 CI run（${i}/80），等待…"
+              echo "尚未找到 CI run（${i}/180），等待…"
               sleep 30
               continue
             fi
             status=$(echo "$run" | jq -r '.workflow_runs[0].status')
             conclusion=$(echo "$run" | jq -r '.workflow_runs[0].conclusion // ""')
-            echo "CI status=$status conclusion=$conclusion（${i}/80）"
+            echo "CI status=$status conclusion=$conclusion（${i}/180）"
             if [ "$status" = "completed" ]; then
               if [ "$conclusion" = "success" ]; then
                 echo "该提交的 CI 已全绿"
