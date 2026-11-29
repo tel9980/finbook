@@ -36,7 +36,7 @@ use crate::DbError;
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 60;
+pub const SCHEMA_VERSION: i64 = 61;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -1673,7 +1673,13 @@ CREATE TABLE IF NOT EXISTS price_rule (
     rush_rate     TEXT NOT NULL DEFAULT '0',         -- 加急加价率（%）
     effective_from TEXT NOT NULL DEFAULT '',         -- v49: 生效日期（'' = 立即）
     disabled      INTEGER NOT NULL DEFAULT 0,
-    memo          TEXT NOT NULL DEFAULT ''
+    memo          TEXT NOT NULL DEFAULT '',
+    -- v61：报价的税与取整。来料加工报价天天被问「含税多少」、「零头抹掉没」，
+    -- 这两件事以前只能心算，算错了还得回头改单。
+    tax_rate      TEXT NOT NULL DEFAULT '0',         -- 税率，小数（0.13 = 13%）
+    tax_incl      INTEGER NOT NULL DEFAULT 0,        -- 单价是含税价（1）还是不含税（0）
+    round_mode    TEXT NOT NULL DEFAULT '',          -- ''/down 抹零/round 四舍五入/up 进位
+    round_to      TEXT NOT NULL DEFAULT '0.01'       -- 取整步长（元）：0.01/0.1/1/10
 );
 
 -- 加工费调价历史（v53）：一次改价一条，记改前改后
@@ -2054,6 +2060,22 @@ const MIGRATE_V59: &[(&str, &str, &str)] = &[
         "statement_hash",
         "TEXT NOT NULL DEFAULT ''",
     ),
+];
+
+/// v60 → v61：加工费报价补「税」与「取整」四个字段
+///
+/// 来料加工的报价单每天都在回答两个问题：「含税一共多少」「零头抹了没」。
+/// 以前这两件事都不在账里 —— 报价只是「数量 × 单价」，税率靠嘴说，
+/// 抹零靠手算，算错了要回头改单，而且改完谁也说不清当初怎么算的。
+///
+/// 四列都是纯加列、没有索引引用它们，所以走 `migrate_generic` 即可。
+/// `round_to` 默认 `0.01`：`round_mode` 非空时它才是步长；模式为空时
+/// 一律不取整（见 `processfee::apply_round`），所以默认值不影响老规则。
+const MIGRATE_V61: &[(&str, &str, &str)] = &[
+    ("price_rule", "tax_rate", "TEXT NOT NULL DEFAULT '0'"),
+    ("price_rule", "tax_incl", "INTEGER NOT NULL DEFAULT 0"),
+    ("price_rule", "round_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("price_rule", "round_to", "TEXT NOT NULL DEFAULT '0.01'"),
 ];
 
 const MIGRATE_V45: &[(&str, &str, &str)] = &[
@@ -2618,6 +2640,8 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             migrate_generic(conn, MIGRATE_V59)?;
             // v60：科目明细期初查询的复合索引（纯建索引，两列都不来自任何迁移清单）
             migrate_v60(conn)?;
+            // v61：加工费报价的税率与取整规则（纯加列，无索引引用）
+            migrate_generic(conn, MIGRATE_V61)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -3026,6 +3050,7 @@ mod tests {
             .chain(MIGRATE_V44.iter())
             .chain(MIGRATE_V45.iter())
             .chain(MIGRATE_V59.iter())
+            .chain(MIGRATE_V61.iter())
         {
             // DROP COLUMN 不允许还有索引指着该列，先摘掉相关索引
             for idx in indexes_of(&conn, table) {
@@ -3060,6 +3085,7 @@ mod tests {
             .chain(MIGRATE_V44.iter())
             .chain(MIGRATE_V45.iter())
             .chain(MIGRATE_V59.iter())
+            .chain(MIGRATE_V61.iter())
         {
             assert!(
                 column_exists(&conn, table, col).unwrap(),

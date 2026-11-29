@@ -65,6 +65,21 @@ pub struct PriceRule {
     pub qty_from: String,
     /// 数量档上限（空 = 不限）。含端点
     pub qty_to: String,
+    /// 税率（小数，`0.13` = 13%）。`0` = 不含税报价
+    ///
+    /// 存税率而不是「含税价 / 不含税价」两个字段：口径切换时单价本身不动，
+    /// 只有税额在动。存两个价立刻就会出现「改了一个、另一个忘了改」。
+    pub tax_rate: Money,
+    /// [`PriceRule::unit_price`] 是含税价（`true`）还是不含税价（`false`）
+    pub tax_incl: bool,
+    /// 取整方式：`""` 不取整 / `down` 抹零（舍去）/ `round` 四舍五入 / `up` 进位
+    ///
+    /// 氧化厂收钱极少收分：要么抹到元，要么「凑个整」。以前只能报价后手算，
+    /// 算错了还得回头改单；这里把「怎么取整」变成规则的一部分，报价时自动带上
+    /// 取整后的金额与差额，差额可以直接走差异核销。
+    pub round_mode: String,
+    /// 取整步长（元）：`0.01` 抹分、`0.1` 抹角、`1` 抹元、`10` 凑整十
+    pub round_to: Money,
     pub disabled: bool,
     pub memo: String,
 }
@@ -88,6 +103,10 @@ impl Default for PriceRule {
             band_to: String::new(),
             qty_from: String::new(),
             qty_to: String::new(),
+            tax_rate: Money::ZERO,
+            tax_incl: false,
+            round_mode: String::new(),
+            round_to: Money::parse_or_zero("0.01"),
             disabled: false,
             memo: String::new(),
         }
@@ -117,11 +136,29 @@ pub struct FeeQuote {
     pub effective_from: String,
     /// 是否还没到生效日（前端要提示「这个价 X 月 X 日才生效」）
     pub future: bool,
+    /// 税率（小数，`0.13` = 13%）
+    pub tax_rate: Money,
+    /// 规则的单价是不是含税价（决定 [`FeeQuote::total`] 往哪边拆）
+    pub tax_incl: bool,
+    /// 不含税金额
+    pub amount_excl: Money,
+    /// 税额
+    pub tax: Money,
+    /// 价税合计
+    pub amount_incl: Money,
+    /// 取整方式（空 = 不取整）
+    pub round_mode: String,
+    /// 取整步长（元）
+    pub round_to: Money,
+    /// 取整后的应收金额（不取整时 = [`FeeQuote::amount_incl`]）
+    pub rounded: Money,
+    /// 取整带来的差额 = `rounded - amount_incl`，负数表示抹掉
+    pub round_diff: Money,
 }
 
 const COLS: &str = "id,name,item_code,customer_code,unit,unit_price,min_charge,rush_fee,\
                     rush_rate,disabled,memo,effective_from,process,band_dim,band_from,band_to,\
-                    qty_from,qty_to";
+                    qty_from,qty_to,tax_rate,tax_incl,round_mode,round_to";
 
 fn map_rule(r: &rusqlite::Row) -> rusqlite::Result<PriceRule> {
     Ok(PriceRule {
@@ -143,6 +180,10 @@ fn map_rule(r: &rusqlite::Row) -> rusqlite::Result<PriceRule> {
         band_to: r.get(15)?,
         qty_from: r.get(16)?,
         qty_to: r.get(17)?,
+        tax_rate: crate::read_money(r, 18)?,
+        tax_incl: r.get::<_, i64>(19)? != 0,
+        round_mode: r.get(20)?,
+        round_to: crate::read_money(r, 21)?,
     })
 }
 
@@ -179,6 +220,14 @@ pub fn quote_on(rule: &PriceRule, qty: Money, rush: bool, today: &str) -> FeeQuo
     } else {
         Money::ZERO
     };
+    let total = subtotal + rush_extra;
+    // 价税分离：`total` 是哪一边由 `tax_incl` 决定，另一边反算出来。
+    // 顺序不能反 —— 先定死「客户实付」那一侧，再拆税，拆出来的两个数相加
+    // 必须**精确**等于它（尾差一律塞税额），否则打印出来「不含税 + 税额 ≠ 合计」。
+    let (amount_excl, tax, amount_incl) = split_tax(total, rule.tax_rate, rule.tax_incl);
+    // 取整作用在**客户实付**那一侧（价税合计），不是不含税金额：
+    // 客户掏钱时抹的是总价的零头，抹完再倒推不含税只会得到更乱的数。
+    let rounded = apply_round(amount_incl, &rule.round_mode, rule.round_to);
     FeeQuote {
         rule_id: rule.id,
         rule_name: rule.name.clone(),
@@ -191,10 +240,67 @@ pub fn quote_on(rule: &PriceRule, qty: Money, rush: bool, today: &str) -> FeeQuo
         rush_fee: rule.rush_fee,
         rush_rate: rule.rush_rate,
         rush_extra,
-        total: subtotal + rush_extra,
+        total,
         effective_from: rule.effective_from.clone(),
         future: !today.is_empty() && is_future(rule, today),
+        tax_rate: rule.tax_rate,
+        tax_incl: rule.tax_incl,
+        amount_excl,
+        tax,
+        amount_incl,
+        round_mode: rule.round_mode.trim().to_string(),
+        round_to: rule.round_to,
+        rounded,
+        round_diff: rounded - amount_incl,
     }
+}
+
+/// 价税分离。
+///
+/// `incl == false` 时 `total` 是不含税金额：税额 = 不含税 × 税率，
+/// 价税合计 = 两者相加。
+///
+/// `incl == true` 时 `total` 是客户看到的含税价：先按
+/// `税额 = 含税 × 税率 / (1 + 税率)` 反算，再 `不含税 = 含税 − 税额`。
+/// **不能反过来**用「含税 ÷ (1+税率)」先算不含税 —— 那样两者相加会有
+/// 一分钱的尾差（113 ÷ 1.13 = 100.00000000000000000000000001），
+/// 打印出来对不上。税额那一侧吸收尾差是发票的通行做法。
+pub fn split_tax(total: Money, rate: Money, incl: bool) -> (Money, Money, Money) {
+    if rate.is_zero() {
+        return (total, Money::ZERO, total);
+    }
+    if incl {
+        let tax = (total * rate)
+            .checked_div(Money::ONE + rate)
+            .unwrap_or(Money::ZERO)
+            .round2();
+        (total - tax, tax, total)
+    } else {
+        let tax = (total * rate).round2();
+        (total, tax, total + tax)
+    }
+}
+
+/// 按规则取整。
+///
+/// 步长 `step <= 0` 或 `mode` 为空/不认识 → 原样返回（不取整）。
+/// 三个模式都作用在「离零多远」上：`down` 抹零（向零舍去，0.99 → 0.00）、
+/// `round` 四舍五入（半值远离零，与 [`Money::round2`] 同口径）、
+/// `up` 进位（向远离零，0.01 → 1.00）。
+pub fn apply_round(v: Money, mode: &str, step: Money) -> Money {
+    if !step.is_positive() {
+        return v;
+    }
+    let q = v.inner() / step.inner();
+    let q = match mode.trim() {
+        "down" => q.trunc(),
+        "round" => {
+            q.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        }
+        "up" => q.ceil(),
+        _ => return v,
+    };
+    Money::from(q * step.inner()).round2()
 }
 
 /// 这条价还没到生效日？（空日期 = 已生效）
@@ -698,6 +804,34 @@ pub fn rule_save_by(db: &Db, r: &mut PriceRule, who: &str) -> DbResult<i64> {
             .into());
         }
     }
+    // 税率：0-1 之间的小数（13% 填 0.13）。允许 0（= 不含税报价）。
+    // 上限卡 1 而不是 100：税率就是比率，让用户填 13 再靠代码猜「这是百分数」
+    // 只会让一半人填错口径（填 13 被当成 1300%，填 0.13 又被当成 0.13%）。
+    // 提示语里直接给出该写什么。
+    if r.tax_rate.is_negative() || r.tax_rate > Money::ONE {
+        return Err(FinError::msg(format!(
+            "税率要填小数（13% 填 0.13），应在 0-1 之间，实际：{}",
+            r.tax_rate.fmt_exact()
+        ))
+        .into());
+    }
+    // 取整：模式只认三种，步长必须是正数。模式为空时步长一律忽略 ——
+    // 老规则的 `round_to` 默认为 0.01 但 `round_mode` 为空，不能因为一个
+    // 用不上的默认值把存量规则拦在门外。
+    let round_mode = r.round_mode.trim().to_string();
+    if !round_mode.is_empty() && !ROUND_MODES.contains(&round_mode.as_str()) {
+        return Err(FinError::msg(format!(
+            "取整方式只能填 down（抹零）/ round（四舍五入）/ up（进位），不取整就留空。实际：{round_mode}"
+        ))
+        .into());
+    }
+    if !round_mode.is_empty() && !r.round_to.is_positive() {
+        return Err(FinError::msg(format!(
+            "取整步长要大于 0（元）：抹分填 0.01、抹角填 0.1、抹元填 1、凑整十填 10。实际：{}",
+            r.round_to.fmt_exact()
+        ))
+        .into());
+    }
     let tx = db.write_tx()?;
     // 改价前先把旧值读出来 —— 历史里要写的正是「改前 / 改后」
     let before: Option<(String, String, bool)> = if r.id > 0 {
@@ -715,7 +849,7 @@ pub fn rule_save_by(db: &Db, r: &mut PriceRule, who: &str) -> DbResult<i64> {
             "UPDATE price_rule SET name=?2,item_code=?3,customer_code=?4,unit=?5,
              unit_price=?6,min_charge=?7,rush_fee=?8,rush_rate=?9,disabled=?10,memo=?11,
              effective_from=?12,process=?13,band_dim=?14,band_from=?15,band_to=?16,
-             qty_from=?17,qty_to=?18
+             qty_from=?17,qty_to=?18,tax_rate=?19,tax_incl=?20,round_mode=?21,round_to=?22
              WHERE id=?1",
             rusqlite::params![
                 r.id,
@@ -735,7 +869,11 @@ pub fn rule_save_by(db: &Db, r: &mut PriceRule, who: &str) -> DbResult<i64> {
                 &band_from,
                 &band_to,
                 &qty_from,
-                &qty_to
+                &qty_to,
+                crate::exact_param(r.tax_rate),
+                r.tax_incl as i64,
+                &round_mode,
+                crate::exact_param(r.round_to)
             ],
         )?;
         if n == 0 {
@@ -746,8 +884,10 @@ pub fn rule_save_by(db: &Db, r: &mut PriceRule, who: &str) -> DbResult<i64> {
         tx.execute(
             "INSERT INTO price_rule(name,item_code,customer_code,unit,unit_price,
              min_charge,rush_fee,rush_rate,disabled,memo,effective_from,process,
-             band_dim,band_from,band_to,qty_from,qty_to)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+             band_dim,band_from,band_to,qty_from,qty_to,
+             tax_rate,tax_incl,round_mode,round_to)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+                    ?18,?19,?20,?21)",
             rusqlite::params![
                 &name,
                 r.item_code.trim(),
@@ -765,7 +905,11 @@ pub fn rule_save_by(db: &Db, r: &mut PriceRule, who: &str) -> DbResult<i64> {
                 &band_from,
                 &band_to,
                 &qty_from,
-                &qty_to
+                &qty_to,
+                crate::exact_param(r.tax_rate),
+                r.tax_incl as i64,
+                &round_mode,
+                crate::exact_param(r.round_to)
             ],
         )?;
         tx.last_insert_rowid()
@@ -1467,10 +1611,14 @@ pub fn import_rules(db: &Db, text: &str, who: &str) -> DbResult<PriceImport> {
                 format!("·{proc_s}")
             }
         );
-        let exist: Option<i64> = db
+        // 顺带把「税 + 取整」也读出来：导入只提供价，税和取整是规则属性。
+        // 不带上它们的话，「重新导一次价目表」会把客户已经配好的税率和
+        // 抹零规则悄悄洗回默认值 —— 而且要等到下次报价才发现。
+        let exist: Option<(i64, String, bool, String, String)> = db
             .conn()
             .query_row(
-                "SELECT id FROM price_rule WHERE item_code=?1 AND customer_code=?2
+                "SELECT id,tax_rate,tax_incl,round_mode,round_to FROM price_rule
+                 WHERE item_code=?1 AND customer_code=?2
                  AND unit=?3 AND effective_from=?4 AND process=?5
                  AND band_dim=?6 AND band_from=?7 AND band_to=?8
                  AND qty_from=?9 AND qty_to=?10
@@ -1487,11 +1635,19 @@ pub fn import_rules(db: &Db, text: &str, who: &str) -> DbResult<PriceImport> {
                     qty_from,
                     qty_to
                 ],
-                |r| r.get(0),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
             )
             .ok();
         let mut r = PriceRule {
-            id: exist.unwrap_or(0),
+            id: exist.as_ref().map(|x| x.0).unwrap_or(0),
             name: if name.is_empty() { auto_name } else { name },
             item_code: item,
             customer_code: cust,
@@ -1509,6 +1665,16 @@ pub fn import_rules(db: &Db, text: &str, who: &str) -> DbResult<PriceImport> {
             band_to,
             qty_from,
             qty_to,
+            tax_rate: exist
+                .as_ref()
+                .map(|x| Money::parse_or_zero(&x.1))
+                .unwrap_or(Money::ZERO),
+            tax_incl: exist.as_ref().map(|x| x.2).unwrap_or(false),
+            round_mode: exist.as_ref().map(|x| x.3.clone()).unwrap_or_default(),
+            round_to: exist
+                .as_ref()
+                .map(|x| Money::parse_or_zero(&x.4))
+                .unwrap_or_else(|| Money::parse_or_zero("0.01")),
         };
         match rule_save_by(db, &mut r, who) {
             Ok(_) => {
@@ -2544,6 +2710,19 @@ pub struct SpecPrice {
 /// 空行自动跳过（从 Excel 复制过来常带空行）；看不懂的规格不猜，原样子返回并带上说明。
 /// 规格档能拿哪一维比（存库的是英文键，界面上是中文）
 pub const BAND_DIMS: &[&str] = &["max", "min", "first", "area"];
+
+/// 取整能填哪几种（空串 = 不取整）。存英文键、界面上是中文，理由同上。
+pub const ROUND_MODES: &[&str] = &["down", "round", "up"];
+
+/// 把取整方式翻成人话
+pub fn round_mode_label(mode: &str) -> &'static str {
+    match mode.trim() {
+        "down" => "抹零（舍去）",
+        "round" => "四舍五入",
+        "up" => "进位",
+        _ => "不取整",
+    }
+}
 
 /// 把「按哪一维比」翻成人话
 pub fn band_dim_label(dim: &str) -> &'static str {
@@ -4177,5 +4356,187 @@ MB03,米,x,2
         let (su, factor) = export_rule_facts(&db, &r).unwrap();
         assert_eq!(su, "件", "没单位档案按件，别导出一列空白");
         assert_eq!(factor, "");
+    }
+
+    // -----------------------------------------------------------------
+    // 税与取整（v61）
+    // -----------------------------------------------------------------
+
+    /// 不含税报价：单价是不含税的，税额加在客户头上。
+    #[test]
+    fn 不含税报价时税额加到客户头上() {
+        let mut r = rule("氧化 不含税", "㎡", "10", "0", "0", "0");
+        r.tax_rate = m("0.13");
+        r.tax_incl = false;
+        let q = quote(&r, m("10"), false);
+        // 10 ㎡ × 10 元 = 100，加 13% 税
+        assert_eq!(q.amount_excl.fmt_money(), "100.00");
+        assert_eq!(q.tax.fmt_money(), "13.00");
+        assert_eq!(q.amount_incl.fmt_money(), "113.00");
+        // 没配取整 → 取整后金额就是价税合计
+        assert_eq!(q.rounded.fmt_money(), "113.00");
+        assert_eq!(q.round_diff.fmt_money(), "0.00");
+    }
+
+    /// 含税报价：客户看的就是含税价，税要从里面**拆**出来。
+    #[test]
+    fn 含税报价时从总价里拆税且不含税加税额精确等于总价() {
+        let mut r = rule("氧化 含税", "件", "113", "0", "0", "0");
+        r.tax_rate = m("0.13");
+        r.tax_incl = true;
+        let q = quote(&r, m("1"), false);
+        assert_eq!(q.amount_incl.fmt_money(), "113.00");
+        assert_eq!(q.tax.fmt_money(), "13.00");
+        assert_eq!(q.amount_excl.fmt_money(), "100.00");
+        // 这一条是硬要求：票面「不含税 + 税额」必须正好等于「价税合计」，
+        // 差一分钱客户就会打电话来问。
+        assert_eq!(
+            q.amount_excl + q.tax,
+            q.amount_incl,
+            "不含税 + 税额 必须精确等于价税合计"
+        );
+    }
+
+    /// 拆税不能有尾差：随便扫一批含税价，两边相加都得正好等于总价。
+    #[test]
+    fn 含税拆税不产生尾差() {
+        let mut r = rule("氧化 含税", "件", "0", "0", "0", "0");
+        r.tax_rate = m("0.13");
+        r.tax_incl = true;
+        for cents in [1i64, 7, 99, 100, 113, 1000, 12345, 99999] {
+            let total = Money::from_i64(cents);
+            let (excl, tax, incl) = split_tax(total, r.tax_rate, true);
+            assert_eq!(excl + tax, incl, "{cents} 分：{excl} + {tax} ≠ {incl}");
+            assert_eq!(incl, total, "含税口径下价税合计必须就是输入的总价");
+        }
+    }
+
+    /// 三种取整模式 + 不取整
+    #[test]
+    fn 取整的三种模式与不取整() {
+        let one = m("1");
+        // 抹零：只管舍，不管后面多大
+        assert_eq!(apply_round(m("12.34"), "down", one).fmt_plain(), "12.00");
+        assert_eq!(apply_round(m("12.99"), "down", one).fmt_plain(), "12.00");
+        // 进位：至少一位，哪怕只多一分
+        assert_eq!(apply_round(m("12.01"), "up", one).fmt_plain(), "13.00");
+        assert_eq!(apply_round(m("12.00"), "up", one).fmt_plain(), "12.00");
+        // 四舍五入：半值远离零（与金额的舍入口径一致，不用银行家舍入）
+        assert_eq!(apply_round(m("12.49"), "round", one).fmt_plain(), "12.00");
+        assert_eq!(apply_round(m("12.50"), "round", one).fmt_plain(), "13.00");
+        // 步长可以更细：抹到角
+        assert_eq!(
+            apply_round(m("12.34"), "down", m("0.1")).fmt_plain(),
+            "12.30"
+        );
+        // 模式为空 / 不认识 / 步长非正 → 一分不动
+        assert_eq!(apply_round(m("12.34"), "", one).fmt_plain(), "12.34");
+        assert_eq!(apply_round(m("12.34"), "banana", one).fmt_plain(), "12.34");
+        assert_eq!(
+            apply_round(m("12.34"), "down", Money::ZERO).fmt_plain(),
+            "12.34"
+        );
+    }
+
+    /// 报价链路上取整作用在「价税合计」这一侧，并给出抹掉的差额。
+    #[test]
+    fn 报价按规则取整并给出抹零差额() {
+        let mut r = rule("氧化 抹到元", "㎡", "12.5", "0", "0", "0");
+        r.tax_rate = m("0.13");
+        r.tax_incl = false;
+        r.round_mode = "down".to_string();
+        r.round_to = m("1");
+        // 12.5 × 3 = 37.5，税 4.88（四舍五入到分），价税合计 42.38
+        let q = quote(&r, m("3"), false);
+        assert_eq!(q.amount_excl.fmt_money(), "37.50");
+        assert_eq!(q.tax.fmt_money(), "4.88");
+        assert_eq!(q.amount_incl.fmt_money(), "42.38");
+        // 抹到元 → 42.00，客户少付 0.38
+        assert_eq!(q.rounded.fmt_money(), "42.00");
+        assert_eq!(q.round_diff.fmt_money(), "-0.38");
+        // 差额必须能被「取整后 − 价税合计」还原，前端就是拿它去开差异核销
+        assert_eq!(q.rounded - q.amount_incl, q.round_diff);
+    }
+
+    /// 老规则（没配税、没配取整）报价结果一个字都不该变。
+    #[test]
+    fn 不配税不配取整时报价与以前一致() {
+        let r = rule("氧化 老价", "㎡", "10", "20", "5", "0");
+        let q = quote(&r, m("1"), true);
+        // 1 ㎡ × 10 = 10，起步 20 补 10，加急 5（固定）+ 30×0 = 5 → 25
+        assert_eq!(q.total.fmt_money(), "25.00");
+        assert_eq!(q.tax_rate.fmt_plain(), "0.00");
+        assert!(q.round_mode.is_empty(), "没配取整就该是空串");
+        assert_eq!(q.amount_excl.fmt_money(), "25.00");
+        assert_eq!(q.tax.fmt_money(), "0.00");
+        assert_eq!(q.amount_incl.fmt_money(), "25.00");
+        assert_eq!(q.rounded.fmt_money(), "25.00");
+        assert_eq!(q.round_diff.fmt_money(), "0.00");
+    }
+
+    /// 税率与取整要能落库、能读回来（走 v61 的四列）。
+    #[test]
+    fn 税率与取整规则存得进读得出() {
+        let db = crate::tests::mem();
+        let mut r = rule("氧化 含税抹零", "㎡", "88.88", "0", "0", "0");
+        r.tax_rate = m("0.06");
+        r.tax_incl = true;
+        r.round_mode = "round".to_string();
+        r.round_to = m("0.1");
+        let id = rule_save(&db, &mut r).unwrap();
+        // 税率不是两位小数（6% 之外的 13.5% 之类），落库不能只存到分
+        let mut r2 = rule("检测 13.5%", "件", "5", "0", "0", "0");
+        r2.tax_rate = m("0.135");
+        r2.round_mode = "up".to_string();
+        r2.round_to = m("10");
+        rule_save(&db, &mut r2).unwrap();
+
+        let got = rule_list(&db)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == id)
+            .expect("刚存的规则得在列表里");
+        assert_eq!(got.tax_rate.fmt_exact(), "0.06");
+        assert!(got.tax_incl, "含税标记丢了，报价就会往反方向拆税");
+        assert_eq!(got.round_mode, "round");
+        assert_eq!(got.round_to.fmt_plain(), "0.10");
+        let g2 = rule_list(&db)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.name == "检测 13.5%")
+            .expect("13.5% 那条也得在");
+        assert_eq!(g2.tax_rate.fmt_exact(), "0.135", "税率别按两位小数截断");
+        assert_eq!(g2.round_to.fmt_plain(), "10.00");
+    }
+
+    /// 填错的税与取整要当场拦下，别等到报价时才算歪。
+    #[test]
+    fn 税率与取整填错被拒() {
+        let db = crate::tests::mem();
+        // 税率写成百分数（13）是最常见的一种错
+        let mut r = rule("填成百分数", "件", "1", "0", "0", "0");
+        r.tax_rate = m("13");
+        let e = rule_save(&db, &mut r).unwrap_err().to_string();
+        assert!(e.contains("税率要填小数"), "实际：{e}");
+
+        let mut r = rule("负数税率", "件", "1", "0", "0", "0");
+        r.tax_rate = m("-0.1");
+        assert!(rule_save(&db, &mut r).is_err(), "负税率必须拒");
+
+        let mut r = rule("乱填取整", "件", "1", "0", "0", "0");
+        r.round_mode = "四舍五入".to_string();
+        let e = rule_save(&db, &mut r).unwrap_err().to_string();
+        assert!(e.contains("取整方式只能填"), "实际：{e}");
+
+        let mut r = rule("零步长", "件", "1", "0", "0", "0");
+        r.round_mode = "down".to_string();
+        r.round_to = Money::ZERO;
+        let e = rule_save(&db, &mut r).unwrap_err().to_string();
+        assert!(e.contains("取整步长要大于 0"), "实际：{e}");
+
+        // 没配取整时步长的默认值不参与校验：存量规则不能被它拦住
+        let mut ok = rule("不取整 默认步长", "件", "1", "0", "0", "0");
+        ok.round_to = Money::ZERO;
+        assert!(rule_save(&db, &mut ok).is_ok(), "mode 空时步长应被忽略");
     }
 }

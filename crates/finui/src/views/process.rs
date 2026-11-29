@@ -704,6 +704,14 @@ pub struct RuleBuf {
     pub qty_from: String,
     /// 数量档上限（空 = 不限，含端点）
     pub qty_to: String,
+    /// 税率（小数，13% 填 `0.13`；空 = 不含税）
+    pub tax_rate: String,
+    /// 单价是含税价
+    pub tax_incl: bool,
+    /// 取整方式（空 = 不取整 / down / round / up）
+    pub round_mode: String,
+    /// 取整步长（元）
+    pub round_to: String,
 }
 
 impl RuleBuf {
@@ -739,6 +747,14 @@ impl RuleBuf {
             band_to: r.band_to.clone(),
             qty_from: r.qty_from.clone(),
             qty_to: r.qty_to.clone(),
+            tax_rate: if r.tax_rate.is_zero() {
+                String::new()
+            } else {
+                r.tax_rate.fmt_qty()
+            },
+            tax_incl: r.tax_incl,
+            round_mode: r.round_mode.clone(),
+            round_to: r.round_to.fmt_qty(),
         }
     }
 
@@ -762,6 +778,14 @@ impl RuleBuf {
             band_to: self.band_to.trim().to_string(),
             qty_from: self.qty_from.trim().to_string(),
             qty_to: self.qty_to.trim().to_string(),
+            tax_rate: widgets::parse_money(&self.tax_rate),
+            tax_incl: self.tax_incl,
+            round_mode: self.round_mode.trim().to_string(),
+            round_to: if self.round_to.trim().is_empty() {
+                Money::parse_or_zero("0.01")
+            } else {
+                widgets::parse_money(&self.round_to)
+            },
         }
     }
 }
@@ -1115,6 +1139,35 @@ impl PriceRulesView {
             ui.checkbox(&mut self.ed.disabled, "停用");
         });
         ui.horizontal(|ui| {
+            txt(ui, "税率");
+            widgets::money_input(ui, &mut self.ed.tax_rate, 70.0);
+            txt(
+                ui,
+                RichText::new("13% 填 0.13，留空=不含税")
+                    .size(11.0)
+                    .color(palette::GRID),
+            );
+            ui.checkbox(&mut self.ed.tax_incl, "单价含税");
+            ui.separator();
+            txt(ui, "取整");
+            for (k, label) in [
+                ("", "不取整"),
+                ("down", "抹零"),
+                ("round", "四舍五入"),
+                ("up", "进位"),
+            ] {
+                ui.selectable_value(&mut self.ed.round_mode, k.to_string(), label);
+            }
+            txt(ui, "步长");
+            widgets::money_input(ui, &mut self.ed.round_to, 64.0);
+            txt(
+                ui,
+                RichText::new("0.01 抹分 / 1 抹元 / 10 凑整十")
+                    .size(11.0)
+                    .color(palette::GRID),
+            );
+        });
+        ui.horizontal(|ui| {
             txt(ui, "备注");
             widgets::text_input(ui, &mut self.ed.memo, 240.0, "选填");
             txt(ui, "生效日");
@@ -1302,6 +1355,33 @@ impl PriceRulesView {
                     .strong()
                     .size(15.0),
             );
+            // 税与取整只在配了的时候才显示：绝大多数价既不含税也不取整，
+            // 每条都挂一行「税额 0.00」只是噪音。
+            if q.tax_rate.is_positive() {
+                txt(
+                    ui,
+                    format!(
+                        "价税分离（{}%）：不含税 {} + 税 {} = {}",
+                        (q.tax_rate * Money::from_i64(100)).fmt_qty(),
+                        q.amount_excl.fmt_money(),
+                        q.tax.fmt_money(),
+                        q.amount_incl.fmt_money()
+                    ),
+                );
+            }
+            if !q.round_mode.trim().is_empty() {
+                txt(
+                    ui,
+                    format!(
+                        "{}（步长 {}）：{} → 应收 {}（差额 {}）",
+                        processfee::round_mode_label(&q.round_mode),
+                        q.round_to.fmt_qty(),
+                        q.amount_incl.fmt_money(),
+                        q.rounded.fmt_money(),
+                        q.round_diff.fmt_money()
+                    ),
+                );
+            }
         }
 
         ui.add_space(10.0);

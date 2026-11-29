@@ -1139,7 +1139,7 @@ async function viewPriceRules(main) {
   };
 
   const openBand = (r) => {
-    const d = r || { id: 0, item_code: "", customer_code: "", process: "", band_dim: "max", band_from: "", band_to: "", unit: "", unit_price: "", min_charge: "", effective_from: "", memo: "" };
+    const d = r || { id: 0, item_code: "", customer_code: "", process: "", band_dim: "max", band_from: "", band_to: "", unit: "", unit_price: "", min_charge: "", effective_from: "", memo: "", tax_rate: "", tax_incl: false, round_mode: "", round_to: "0.01" };
     const dimOpt = (k) => ["max", "min", "first", "area"].map((x) => `<option value="${x}"${String(d.band_dim) === x ? " selected" : ""}>${{ max: "最长边", min: "最短边", first: "第一维", area: "面积" }[x]}</option>`).join("");
     const m = modal(`<h3>${r && r.id ? "修改" : "新增"}一段规格价</h3>
       <div class="field"><label>物料编码</label><input id="pb-item" value="${esc(d.item_code)}" placeholder="留空 = 任意物料" /></div>
@@ -1154,6 +1154,15 @@ async function viewPriceRules(main) {
       <div class="field"><label>数量下限（计价数量，不含）</label><input id="pb-qfrom" value="${esc(d.qty_from)}" placeholder="留空 = 不限，如 500" /></div>
       <div class="field"><label>数量上限（含）</label><input id="pb-qto" value="${esc(d.qty_to)}" placeholder="留空 = 不限，如 500" /></div>
       <div class="field"><label>生效日期</label><input id="pb-ef" value="${esc(d.effective_from)}" placeholder="留空 = 立即" /></div>
+      <div class="field"><label>税率（13% 填 0.13，留空 = 不含税）</label><input id="pb-tax" value="${d.tax_rate && Number(d.tax_rate) ? esc(priceIn(d.tax_rate)) : ""}" placeholder="0.13" /></div>
+      <div class="field"><label>单价口径</label><select id="pb-incl">
+        <option value="0"${d.tax_incl ? "" : " selected"}>不含税价（税加在客户头上）</option>
+        <option value="1"${d.tax_incl ? " selected" : ""}>含税价（从总价里拆税）</option>
+      </select></div>
+      <div class="field"><label>取整</label><select id="pb-round">
+        ${[["", "不取整"], ["down", "抹零（舍去）"], ["round", "四舍五入"], ["up", "进位"]].map(([v, t]) => `<option value="${v}"${String(d.round_mode || "") === v ? " selected" : ""}>${t}</option>`).join("")}
+      </select></div>
+      <div class="field"><label>取整步长（元）</label><input id="pb-roundto" value="${esc(d.round_to || "0.01")}" placeholder="0.01 抹分 / 0.1 抹角 / 1 抹元 / 10 凑整十" /></div>
       <div class="muted" style="font-size:12px">例①（按尺寸）：<b>最长边 / 上限 200 / 件 / 0.2</b> 与
         <b>最长边 / 下限 200 / 米 / 1.5</b>，就是「200cm 以下 0.2 元一件，以上 1.5 元一米」。<br />
         例②（按批量）：只填<b>数量上限 500</b> 单价 0.35，再一条只填<b>数量下限 500</b> 单价 0.25，
@@ -1177,6 +1186,10 @@ async function viewPriceRules(main) {
         unit_price: $("#pb-price", m).value.trim(),
         min_charge: $("#pb-min", m).value.trim(),
         effective_from: $("#pb-ef", m).value.trim(),
+        tax_rate: $("#pb-tax", m).value.trim(),
+        tax_incl: $("#pb-incl", m).value === "1",
+        round_mode: $("#pb-round", m).value,
+        round_to: $("#pb-roundto", m).value.trim(),
       };
       if (!body.unit || !body.unit_price) {
         toast("口径和单价都要填", "err");
@@ -1195,6 +1208,34 @@ async function viewPriceRules(main) {
         toast(e.message, "err");
       }
     };
+  };
+
+  /// 报价结果里的「税 + 取整」两行
+  ///
+  /// 只在规则真配了税或取整时才出这两行：绝大多数价既不含税也不取整，
+  /// 每条都挂「税额 0.00」只会把报价单读成一张废纸。
+  const taxRows = (x) => {
+    const rows = [];
+    const rate = Number(x.tax_rate || 0);
+    if (rate > 0) {
+      rows.push(
+        `<tr><td>价税分离（税率 ${(rate * 100).toFixed(rate * 100 % 1 ? 2 : 0)}%，${x.tax_incl ? "含税价" : "不含税价"}）</td>` +
+          `<td class="num">不含税 ${fmt(x.amount_excl)} + 税 ${fmt(x.tax)} = ${fmt(x.amount_incl)}</td></tr>`
+      );
+    }
+    if (x.round_mode) {
+      const label = { down: "抹零", round: "四舍五入", up: "进位" }[x.round_mode] || x.round_mode;
+      rows.push(
+        `<tr><td>取整（${label}，步长 ${priceIn(x.round_to)}）</td>` +
+          `<td class="num">${fmt(x.amount_incl)} → <b>${fmt(x.rounded)}</b>` +
+          (Number(x.round_diff) ? `（抹掉 ${fmt(x.round_diff)}）` : "") +
+          `</td></tr>`
+      );
+      rows.push(
+        `<tr><td><b>应收</b></td><td class="num"><b>${fmt(x.rounded)}</b></td></tr>`
+      );
+    }
+    return rows.join("");
   };
 
   const openUnit = (u) => {
@@ -1541,7 +1582,7 @@ async function viewPriceRules(main) {
         <tr><td>数量 × 单价</td><td class="num">${fmt(x.qty)} ${esc(x.unit)} × ${fmt(x.unit_price)} = ${fmt(x.base)}</td></tr>
         <tr><td>起步价补差</td><td class="num">${fmt(x.floor_extra)}（起步 ${fmt(x.min_charge)}）</td></tr>
         <tr><td>加急加价</td><td class="num">${fmt(x.rush_extra)}（固定 ${fmt(x.rush_fee)} + ${fmt(x.rush_rate)}%）</td></tr>
-        ${fut}<tr><td><b>合计</b></td><td class="num"><b>${fmt(x.total)}</b></td></tr></tbody></table>`;
+        ${fut}<tr><td><b>合计</b></td><td class="num"><b>${fmt(x.total)}</b></td></tr>${taxRows(x)}</tbody></table>`;
     } catch (e) {
       $("#pr-q-out", main).innerHTML = `<div style="color:var(--err)">${esc(e.message)}</div>`;
     }

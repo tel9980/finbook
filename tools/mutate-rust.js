@@ -1169,6 +1169,37 @@ const MUT = [
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::规则匹配优先级与停用"],
   },
   {
+    // 抹零改成进位：客户该被抹掉的零头反而被加上去（42.38 报成 43）。
+    name: "㊴ 加工费抹零方向反了（抹零变进位）",
+    file: "crates/findb/src/processfee.rs",
+    from: '        "down" => q.trunc(),',
+    to: '        "down" => q.ceil(),',
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::取整的三种模式与不取整"],
+  },
+  {
+    // 含税拆税漏掉分母 (1+税率)：113 元的含税价被拆成「不含税 113 + 税 14.69」，
+    // 报出来的价税合计直接翻倍，而且票面「不含税 + 税额」对不上合计。
+    name: "㊴ 含税价拆税漏掉 1+税率 的分母",
+    file: "crates/findb/src/processfee.rs",
+    from: "            .checked_div(Money::ONE + rate)",
+    to: "            .checked_div(Money::ONE)",
+    cmd: [
+      "test",
+      "-p",
+      "findb",
+      "--lib",
+      "processfee::tests::含税报价时从总价里拆税且不含税加税额精确等于总价",
+    ],
+  },
+  {
+    // 税率上限放到 100：把「13」当 13% 收下来，等于按 1300% 收税，报价单看着正常。
+    name: "㊴ 税率上限放开到 100（百分数被当成小数收下）",
+    file: "crates/findb/src/processfee.rs",
+    from: "    if r.tax_rate.is_negative() || r.tax_rate > Money::ONE {",
+    to: "    if r.tax_rate.is_negative() || r.tax_rate > Money::from_i64(100) {",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::税率与取整填错被拒"],
+  },
+  {
     // 计件不按期间：上个月的报工也算进本月，工资会重复发。
     name: "㊳ 计件工资不按期间过滤报工流水",
     file: "crates/findb/src/piecepay.rs",
@@ -1891,7 +1922,7 @@ const MUT = [
     // 于是没人发现底下埋了一份重复价。
     name: "70 导入同一格不覆盖（价目表越导越臃肿）",
     file: "crates/findb/src/processfee.rs",
-    from: "            id: exist.unwrap_or(0),\n            name: if name.is_empty() { auto_name } else { name },",
+    from: "            id: exist.as_ref().map(|x| x.0).unwrap_or(0),\n            name: if name.is_empty() { auto_name } else { name },",
     to: "            id: 0,\n            name: if name.is_empty() { auto_name } else { name },",
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::导入单价_覆盖同一格"],
   },

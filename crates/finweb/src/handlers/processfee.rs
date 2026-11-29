@@ -45,6 +45,18 @@ pub struct PriceRuleReq {
     /// 数量档上限（空 = 不限，含端点）
     #[serde(default)]
     pub qty_to: String,
+    /// 税率（小数，13% 填 `0.13`；空或 0 = 不含税报价）
+    #[serde(default)]
+    pub tax_rate: String,
+    /// 单价是含税价（`true`）还是不含税价（`false`）
+    #[serde(default)]
+    pub tax_incl: bool,
+    /// 取整方式：空 = 不取整 / `down` 抹零 / `round` 四舍五入 / `up` 进位
+    #[serde(default)]
+    pub round_mode: String,
+    /// 取整步长（元，空 = 0.01）
+    #[serde(default)]
+    pub round_to: String,
 }
 
 fn money_or_zero(s: &str) -> Result<Money, AppError> {
@@ -109,14 +121,41 @@ pub(super) async fn save_price_rule(
         band_to: req.band_to.trim().to_string(),
         qty_from: req.qty_from.trim().to_string(),
         qty_to: req.qty_to.trim().to_string(),
+        tax_rate: money_or_zero(&req.tax_rate)?,
+        tax_incl: req.tax_incl,
+        round_mode: req.round_mode.trim().to_string(),
+        round_to: match req.round_to.trim() {
+            "" => Money::parse_or_zero("0.01"),
+            x => parse_money_checked(x)?,
+        },
     };
     let id = findb::processfee::rule_save_by(db, &mut r, user.username())?;
+    // 税与取整只在真配了的时候才写进日志 —— 绝大多数规则都是不含税不取整，
+    // 每条都挂一句「税率 0 / 不取整」只会把日志淹掉，真正改过的那次反而找不到。
+    let tax_note = if r.tax_rate.is_zero() {
+        String::new()
+    } else {
+        format!(
+            " 税率 {}%（单价{}）",
+            (r.tax_rate * 100i64).fmt_plain(),
+            if r.tax_incl { "含税" } else { "不含税" }
+        )
+    };
+    let round_note = if r.round_mode.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            " 取整 {}步长 {}",
+            findb::processfee::round_mode_label(&r.round_mode),
+            r.round_to.fmt_plain()
+        )
+    };
     db.log(
         user.username(),
         "销售",
         "加工费规则",
         &format!(
-            "{} 单价 {}/{}{} 起步 {} 加急 {}+{}%",
+            "{} 单价 {}/{}{} 起步 {} 加急 {}+{}%{}{}",
             r.name,
             r.unit_price,
             r.unit,
@@ -127,7 +166,9 @@ pub(super) async fn save_price_rule(
             },
             r.min_charge,
             r.rush_fee,
-            r.rush_rate
+            r.rush_rate,
+            tax_note,
+            round_note
         ),
     )?;
     Ok(Json(json!({ "ok": true, "id": id })))
