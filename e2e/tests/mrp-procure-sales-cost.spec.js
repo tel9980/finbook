@@ -31,11 +31,13 @@ test("采购单据：请购单保存→审批", async ({ page }) => {
 test("销售单据：报价单保存→审批", async ({ page }) => {
   await newBook(page, `E2E销售${Date.now()}`);
   await page.click('.nav-item[data-view="so-doc"]');
-  await page.fill("#sd-cust", "C01");
-  await page.fill("#sd-item", "140501");
-  await page.fill("#sd-qty", "2");
-  await page.fill("#sd-price", "10");
-  await page.click("#sd-save");
+  // v1.8.132 起报价单是多行明细编辑器（#quo-editor），不再是 #sd-cust/#sd-item 那套
+  // 单行录入栏。明细行的输入框用 data-qf + data-i 定位，第一行下标为 0。
+  await page.fill("#quo-cust", "C01");
+  await page.fill('[data-qf="item_code"][data-i="0"]', "140501");
+  await page.fill('[data-qf="qty"][data-i="0"]', "2");
+  await page.fill('[data-qf="unit_price"][data-i="0"]', "10");
+  await page.click("#quo-save");
   await expect(page.locator("#sd-list")).toContainText("C01", { timeout: 15_000 });
 
   await page.locator("[data-quo-approve]").first().click();

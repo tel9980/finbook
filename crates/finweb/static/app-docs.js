@@ -417,6 +417,9 @@ async function viewSoDoc(main) {
   });
   let quo = QUO_EMPTY();
   const numv = (v) => Number(String(v == null ? 0 : v).replace(/,/g, "")) || 0;
+  // 发给后端的金额字段一律转成字符串数字：空串会被 Money 的 Deserialize 拒掉（422）。
+  // 后端要的是 "0" 而不是 ""——少了这一步，只要有一行没填税率整张单就存不进去。
+  const moneyStr = (v) => { const s = String(v == null ? "" : v).replace(/,/g, "").trim(); return s === "" ? "0" : s; };
   const calcLine = (l) => {
     const qty = numv(l.qty), price = numv(l.unit_price), rate = numv(l.tax_rate) / 100;
     const gross = Math.round(qty * price * 100) / 100;
@@ -513,10 +516,16 @@ async function viewSoDoc(main) {
       quo.round_mode = $("#quo-round").value;
       quo.round_to = $("#quo-roundto").value.trim() || "0.01";
       quo.memo = $("#quo-memo").value.trim();
-      const lines = quo.lines.filter((l) => l.item_code);
+      const lines = quo.lines.filter((l) => l.item_code).map((l) => ({
+        ...l,
+        qty: moneyStr(l.qty),
+        unit_price: moneyStr(l.unit_price),
+        tax_rate: moneyStr(l.tax_rate),
+        round_to: moneyStr(l.round_to) || "0.01",
+      }));
       if (!lines.length) { toast("至少一行要有物料编码", "err"); return; }
       if (!quo.customer_code) { toast("先填客户编码", "err"); return; }
-      const payload = { ...quo, lines };
+      const payload = { ...quo, round_to: moneyStr(quo.round_to) || "0.01", lines };
       try {
         const r = quo.id
           ? await api(`/sales/quote/${quo.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
