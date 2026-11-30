@@ -313,9 +313,24 @@ pub fn set_status(db: &Db, id: i64, status: &str, who: &str) -> DbResult<Invoice
 
 /// 删除发票
 pub fn delete(db: &Db, id: i64) -> DbResult<()> {
+    // 附件行会随外键 CASCADE 一起没，但**外存的文件**不会 —— 先把路径取出来，
+    // 删库之后再逐个删文件。顺序与 `vouchers::delete` 一致：先删库后删文件，
+    // 反过来一旦删库失败，发票还在而原件已经没了。
+    let files: Vec<String> = crate::attach::list_invoice(db, id)?
+        .into_iter()
+        .filter(|a| !a.inline)
+        .filter_map(|a| a.path)
+        .collect();
     let n = db.conn().execute("DELETE FROM invoice WHERE id=?1", [id])?;
     if n == 0 {
         return Err(FinError::not_found(format!("发票 #{id} 不存在")).into());
+    }
+    let dir = crate::attach::dir_of(db);
+    for rel in files {
+        if rel.contains("..") || rel.contains('/') || rel.contains('\\') {
+            continue;
+        }
+        let _ = std::fs::remove_file(dir.join(rel));
     }
     db.log("", "发票", "删除", &format!("#{id}"))?;
     Ok(())

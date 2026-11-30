@@ -123,7 +123,7 @@ pub fn gen_vouchers(db: &Db, period: Period, account: &str, who: &str) -> DbResu
     let suppliers = aux_map(db, AuxKind::Supplier)?;
 
     let mut res = GenResult::default();
-    let stmts = list(db, period, acct)?;
+    let stmts = list(db, period, acct, None)?;
 
     // 整批一个事务：中途失败整体回滚，不留「生成了一半」的凭证
     let tx = db.write_tx()?;
@@ -358,11 +358,23 @@ fn map_stmt(r: &rusqlite::Row) -> rusqlite::Result<Statement> {
 const COLS: &str = "id,period,account_code,biz_date,summary,settle_no,debit,credit,balance,
      entry_id,matched_at,matched_by,statement_hash";
 
-pub fn list(c: &impl crate::AsConn, period: Period, account: &str) -> DbResult<Vec<Statement>> {
-    let mut st = c.conn_ref().prepare(&format!(
+/// 本期本科目的流水。`limit` 传 `None` 表示整本账（自动勾对、余额核对要用全），
+/// 传数字只取前 N 行（界面列表用，避免导入半年对账单后一次拉几万行）。
+pub fn list(
+    c: &impl crate::AsConn,
+    period: Period,
+    account: &str,
+    limit: Option<i64>,
+) -> DbResult<Vec<Statement>> {
+    let cap = crate::clamp_limit(limit);
+    let mut sql = format!(
         "SELECT {COLS} FROM bank_statement WHERE period=?1 AND account_code=?2
          ORDER BY biz_date, id"
-    ))?;
+    );
+    if let Some(n) = cap {
+        sql.push_str(&format!(" LIMIT {n}"));
+    }
+    let mut st = c.conn_ref().prepare(&sql)?;
     let rows = st
         .query_map(rusqlite::params![period.ymm(), account], map_stmt)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -531,7 +543,7 @@ pub fn auto_match(
     // 两个并发 auto_match（或自动勾对撞上手工勾对）会各自基于旧快照判定，把同一
     // 条流水/分录勾到别处。BEGIN IMMEDIATE 让整个过程独占写锁。
     let tx = db.write_tx()?;
-    let mut stmts = list(&tx, period, account)?;
+    let mut stmts = list(&tx, period, account, None)?;
     let books = book_side(&tx, period, account)?;
     let linked = linked_entry_ids(&tx, period, account)?;
     let linked: std::collections::HashSet<i64> = linked.into_iter().collect();
@@ -620,7 +632,7 @@ pub fn auto_match(
     }
 
     // 重新读一次，统计最终勾对数（含本次之前已勾的）
-    stmts = list(&tx, period, account)?;
+    stmts = list(&tx, period, account, None)?;
     res.matched = stmts.iter().filter(|s| s.matched()).count();
     tx.commit()?;
     Ok(res)
@@ -663,7 +675,7 @@ impl Reconciliation {
 }
 
 pub fn reconcile(db: &Db, period: Period, account: &str) -> DbResult<Reconciliation> {
-    let stmts = list(db, period, account)?;
+    let stmts = list(db, period, account, None)?;
     let books = book_side(db, period, account)?;
     let linked: std::collections::HashSet<i64> =
         linked_entry_ids(db, period, account)?.into_iter().collect();
@@ -1240,6 +1252,37 @@ mod tests {
         }
     }
 
+    /// 列表上限：传数字只取前 N 行，传 None 取整本账。
+    ///
+    /// 断言的是**两条路径都真的走了 SQL 的 LIMIT**，而不只是"行数没超"——
+    /// 把 cap 写成永远 None 也能让"没超"成立，但界面导入半年流水时就会
+    /// 一次拉几万行。所以这里同时验：cap=3 得 3 行、None 得 5 行、
+    /// 而且 cap 取的是**排在最前**的行（按业务日期）。
+    #[test]
+    fn list_honours_the_limit_argument() {
+        let db = tmpdb("list_limit");
+        let p = Period::from_ymm(202601);
+        for d in 1..=5 {
+            let mut s = mk_stmt(p);
+            s.biz_date = NaiveDate::from_ymd_opt(2026, 1, d).unwrap();
+            s.summary = format!("第{d}笔");
+            s.debit = Money::from_i64(d as i64);
+            insert(&db, &s).unwrap();
+        }
+        let all = list(&db, p, "100201", None).unwrap();
+        assert_eq!(all.len(), 5, "None 必须取整本账");
+        let three = list(&db, p, "100201", Some(3)).unwrap();
+        assert_eq!(three.len(), 3, "Some(3) 必须只取 3 行");
+        assert_eq!(
+            three[0].summary, "第1笔",
+            "LIMIT 必须按 ORDER BY 取最前的行"
+        );
+        assert_eq!(three[2].summary, "第3笔");
+        // 0 和负数被收敛到 1，不会被当成"不限"或"全不要"
+        assert_eq!(list(&db, p, "100201", Some(0)).unwrap().len(), 1);
+        assert_eq!(list(&db, p, "100201", Some(-9)).unwrap().len(), 1);
+    }
+
     fn tmpdb(name: &str) -> Db {
         let p = std::env::temp_dir().join(format!("finbook_bank_{name}.fbk"));
         let _ = std::fs::remove_file(&p);
@@ -1444,7 +1487,7 @@ mod tests {
         assert_eq!(res.by_no, 1);
         assert_eq!(res.matched, 1);
 
-        let rows = list(&db, p, "100201").unwrap();
+        let rows = list(&db, p, "100201", None).unwrap();
         assert!(rows[0].matched());
         assert!(!rows[1].matched());
 
@@ -1511,7 +1554,7 @@ mod tests {
                    622202,2026-01-20,支付手续费,SN002,15.00,,100985.00\n";
         let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
         assert_eq!(n, 2, "两行都该入库：{w:?}");
-        let rows = list(&db, p, "100201").unwrap();
+        let rows = list(&db, p, "100201", None).unwrap();
         // 第 2 列才是日期，不该整表错位
         assert_eq!(
             rows[0].biz_date.format("%Y-%m-%d").to_string(),
@@ -1538,7 +1581,7 @@ mod tests {
                    2026-01-07 11:00:00,某供应商,材料款,300.00,支出,SN002\n";
         let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
         assert_eq!(n, 2, "两行都该入库：{w:?}");
-        let rows = list(&db, p, "100201").unwrap();
+        let rows = list(&db, p, "100201", None).unwrap();
         assert_eq!(rows[0].debit.fmt_plain(), "1000.00", "收入进借方");
         assert_eq!(rows[0].credit, Money::ZERO);
         assert_eq!(rows[1].credit.fmt_plain(), "300.00", "支出进贷方");
@@ -1558,7 +1601,7 @@ mod tests {
         let csv = "2026-01-06,收到货款,SN001,1000.00,0.00,101000.00\n";
         let (n, w) = import_csv(&db, p, "100201", csv).unwrap();
         assert_eq!(n, 1, "{w:?}");
-        let rows = list(&db, p, "100201").unwrap();
+        let rows = list(&db, p, "100201", None).unwrap();
         assert_eq!(rows[0].summary, "收到货款");
         assert_eq!(rows[0].settle_no, "SN001");
         assert_eq!(rows[0].debit.fmt_plain(), "1000.00");
@@ -1572,7 +1615,7 @@ mod tests {
                    2026-01-20,支付手续费,,-15.00,100985.00\n";
         let (n, _) = import_csv(&db, p, "100201", csv).unwrap();
         assert_eq!(n, 2);
-        let rows = list(&db, p, "100201").unwrap();
+        let rows = list(&db, p, "100201", None).unwrap();
         assert_eq!(rows[0].debit, Money::parse("1000").unwrap());
         assert_eq!(rows[1].credit, Money::parse("15").unwrap());
     }
@@ -1591,7 +1634,7 @@ mod tests {
         let (n, warns) = import_csv(&db, p, "100201", &text).unwrap();
         assert!(warns.is_empty(), "模板自身不应产生警告：{warns:?}");
         assert_eq!(n, t.examples.len());
-        let rows = list(&db, p, "100201").unwrap();
+        let rows = list(&db, p, "100201", None).unwrap();
         assert_eq!(rows[0].debit, Money::parse("68000").unwrap());
         assert!(rows[0].credit.is_zero());
         assert_eq!(rows[1].credit, Money::parse("30000").unwrap());

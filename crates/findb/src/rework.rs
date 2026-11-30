@@ -494,12 +494,15 @@ fn invalid(msg: impl Into<String>) -> crate::DbError {
     crate::DbError::Fin(FinError::validate(msg))
 }
 
-pub fn list(db: &Db, period: Option<Period>) -> DbResult<Vec<ReworkOrder>> {
+/// 加工单列表。`limit` 为 `None` 表示整本账（工序成本要全），数字只取前 N 张。
+pub fn list(db: &Db, period: Option<Period>, limit: Option<i64>) -> DbResult<Vec<ReworkOrder>> {
+    let cap = crate::clamp_limit(limit);
+    let tail = cap.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
     let mut out = Vec::new();
     match period {
         Some(p) => {
             let mut st = db.conn().prepare(&format!(
-                "SELECT {O_COLS} FROM rework_order WHERE period=?1 ORDER BY date DESC, id DESC"
+                "SELECT {O_COLS} FROM rework_order WHERE period=?1 ORDER BY date DESC, id DESC{tail}"
             ))?;
             let rows = st.query_map(rusqlite::params![p.ymm()], map_order)?;
             for r in rows {
@@ -508,7 +511,7 @@ pub fn list(db: &Db, period: Option<Period>) -> DbResult<Vec<ReworkOrder>> {
         }
         None => {
             let mut st = db.conn().prepare(&format!(
-                "SELECT {O_COLS} FROM rework_order ORDER BY date DESC, id DESC"
+                "SELECT {O_COLS} FROM rework_order ORDER BY date DESC, id DESC{tail}"
             ))?;
             let rows = st.query_map([], map_order)?;
             for r in rows {

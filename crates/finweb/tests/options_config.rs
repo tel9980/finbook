@@ -83,6 +83,7 @@ async fn exported_config_covers_every_field() {
         "show_page_no",
         "show_signatures",
         "sign_line",
+        "doc_terms",
     ] {
         assert!(!opts["print"][k].is_null(), "print 缺字段 {k}");
     }

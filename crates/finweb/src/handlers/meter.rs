@@ -83,7 +83,7 @@ pub(super) async fn list_meter(
     let period = query_period(_state.as_ref(), &user, &q);
     let kind = q.get("kind").map(|s| s.as_str()).unwrap_or("");
     let kind_opt = if kind.is_empty() { None } else { Some(kind) };
-    let rows = findb::meter::list(db, Some(period.ymm()), kind_opt)?;
+    let rows = findb::meter::list(db, Some(period.ymm()), kind_opt, Some(findb::LIST_MAX))?;
     let sum = findb::meter::summary(db, period, kind_opt, None)?;
     let items: Vec<serde_json::Value> = rows.iter().map(reading_json).collect();
     Ok(Json(json!({

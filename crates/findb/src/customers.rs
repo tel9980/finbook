@@ -590,7 +590,7 @@ pub fn dunning_records(db: &Db, code: &str) -> DbResult<Vec<CustomerDunning>> {
         });
     }
 
-    for s in crate::statement::list(db, Some("ar"), Some(code))? {
+    for s in crate::statement::list(db, Some("ar"), Some(code), None)? {
         // 对账单没有单一「单据日期」：用生成时间的前 10 位当日期排序；
         // 展示上「对账期间」比时间戳更有意义，放 summary。
         let date = s.created_at.get(..10).unwrap_or(&s.created_at).to_string();

@@ -79,7 +79,7 @@ pub(super) async fn list_rework(
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::Report)?;
     let p = period_param(q.get("period"), current_period(&state, &user))?;
-    let orders = findb::rework::list(&user.db, Some(p))?;
+    let orders = findb::rework::list(&user.db, Some(p), Some(findb::LIST_MAX))?;
     Ok(Json(json!({
         "period": p.label(),
         "orders": orders,

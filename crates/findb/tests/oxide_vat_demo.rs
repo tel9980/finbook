@@ -433,7 +433,7 @@ fn 一般纳税人演示账里四个新功能都有样例数据() {
     let p = fincore::Period::from_ymm(202611);
 
     // 1) 电费台账：一行抄表记录，已结转并挂着凭证；结转额一分不差
-    let rows = findb::meter::list(&db, Some(p.ymm()), Some(findb::meter::KIND_ELECTRIC))
+    let rows = findb::meter::list(&db, Some(p.ymm()), Some(findb::meter::KIND_ELECTRIC), None)
         .expect("读电费台账");
     assert_eq!(rows.len(), 1, "11 月应有一行抄表记录");
     assert_eq!(rows[0].qty, m("15000"), "抄表用量");

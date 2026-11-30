@@ -454,6 +454,12 @@ pub struct DocPrintFields {
     pub voucher: bool,
     pub totals: bool,
     pub sign: bool,
+    /// 打印底部固定条款（账套参数 `print.doc_terms`）。
+    ///
+    /// 默认开：条款本身在账套参数里留空时**什么也不打印**（不是印一个空框），
+    /// 所以默认开不会改变任何既有账套的版式；一旦填了条款，报价单和订单都该带上
+    /// —— 这两类单子都是给客户看的对外承诺，条款漏印一张就得重打一张。
+    pub terms: bool,
     /// 批量时多单紧凑排一页（充分利用 A4）；false = 一单一页
     pub pack: bool,
 }
@@ -479,6 +485,7 @@ impl Default for DocPrintFields {
             voucher: true,
             totals: true,
             sign: true,
+            terms: true,
             pack: true,
         }
     }
@@ -504,6 +511,7 @@ fn all_off() -> DocPrintFields {
         voucher: false,
         totals: false,
         sign: false,
+        terms: false,
         pack: false,
     }
 }
@@ -536,6 +544,7 @@ pub fn fields_from_tokens(csv: &str) -> DocPrintFields {
             "voucher" => f.voucher = true,
             "totals" => f.totals = true,
             "sign" => f.sign = true,
+            "terms" => f.terms = true,
             _ => {}
         }
     }
@@ -667,6 +676,7 @@ tr.l{height:21px;}
 .dsign{display:flex;border:1px solid #000;border-top:none;font-size:11px;}
 .dsign div{flex:1;padding:5px 8px;border-right:1px dotted #999;}
 .dsign div:last-child{border-right:none;}
+.dterms{border:1px solid #000;border-top:none;padding:4px 8px;font-size:10px;color:#333;line-height:1.5;}
 .pbar{position:sticky;top:0;z-index:9;display:flex;gap:14px;align-items:center;background:#1a1a1a;
   color:#fff;padding:8px 14px;font-family:system-ui,sans-serif;font-size:12px;}
 .pbar button{background:#fff;color:#111;border:0;border-radius:4px;padding:6px 14px;font-size:13px;cursor:pointer;}
@@ -733,8 +743,24 @@ fn order_columns(f: &DocPrintFields) -> Vec<(&'static str, &'static str, u32)> {
     cols
 }
 
-fn order_units(f: &DocPrintFields, o: &OrderPrint) -> i32 {
-    DOC_OVERHEAD + o.rows.len() as i32 + i32::from(f.totals) + i32::from(f.sign)
+fn order_units(f: &DocPrintFields, o: &OrderPrint, terms_lines: i32) -> i32 {
+    DOC_OVERHEAD
+        + o.rows.len() as i32
+        + i32::from(f.totals)
+        + i32::from(f.sign)
+        + if f.terms { terms_lines } else { 0 }
+}
+
+/// 条款实际会印出几行（空行不算）—— 分页预算要用它。
+///
+/// 条款是**排版后才出现的行数**，不参与计算就会出现「一页塞 3 张、第 3 张的
+/// 条款被挤到第 4 张纸上」：一张单拆两页，签收栏和条款分家，客户签收时看着像
+/// 少了一截。宁可少塞一张，也不要跨页。
+fn terms_line_count(f: &DocPrintFields, terms: &str) -> i32 {
+    if !f.terms {
+        return 0;
+    }
+    terms.lines().filter(|l| !l.trim().is_empty()).count() as i32
 }
 
 /// 订单套打 HTML（默认 A4；多尺寸见 [`order_forms_sized_html`]）
@@ -759,11 +785,12 @@ pub fn order_forms_sized_html(
     po: &fincore::PrintOptions,
 ) -> String {
     let budget = page_setup(size).1;
+    let terms_lines = terms_line_count(f, &po.doc_terms);
     let mut pages: Vec<Vec<&OrderPrint>> = Vec::new();
     let mut cur: Vec<&OrderPrint> = Vec::new();
     let mut rem = budget;
     for o in orders {
-        let cost = order_units(f, o);
+        let cost = order_units(f, o, terms_lines);
         if f.pack && !cur.is_empty() && cost <= rem {
             cur.push(o);
             rem -= cost;
@@ -784,7 +811,10 @@ pub fn order_forms_sized_html(
         .iter()
         .enumerate()
         .map(|(i, ps)| {
-            let docs: String = ps.iter().map(|o| one_order_doc(o, f)).collect();
+            let docs: String = ps
+                .iter()
+                .map(|o| one_order_doc(o, f, &po.doc_terms))
+                .collect();
             format!(
                 r#"<div class="page">
 <div class="cbar"><span class="co">{company}</span><span>单据套打</span><span>共 {n} 单 · 第 {p} / 共 {t} 页 · {today}</span></div>
@@ -802,7 +832,7 @@ pub fn order_forms_sized_html(
     doc_shell("单据套打", &body, size, auto_print, po)
 }
 
-fn one_order_doc(o: &OrderPrint, f: &DocPrintFields) -> String {
+fn one_order_doc(o: &OrderPrint, f: &DocPrintFields, terms: &str) -> String {
     // 标题区
     let mut no_bits: Vec<String> = Vec::new();
     if f.no {
@@ -894,13 +924,33 @@ fn one_order_doc(o: &OrderPrint, f: &DocPrintFields) -> String {
     } else {
         String::new()
     };
+    // 固定条款：一条一行。空行（含只有一个空格的）直接丢掉 —— 条款区里留空行
+    // 只有一种后果：打印出来一块空白，看着像「这单没填完」。
+    let terms_block = if f.terms {
+        let lines: Vec<&str> = terms
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            String::new()
+        } else {
+            let items: String = lines
+                .iter()
+                .map(|l| format!("<div>{}</div>", esc(l)))
+                .collect();
+            format!(r#"<div class="dterms">{items}</div>"#)
+        }
+    } else {
+        String::new()
+    };
 
     format!(
         r#"<div class="doc">
 <div class="dtitle"><span class="t">{title}</span><span class="no">{no}</span></div>
 {meta}
 <table><thead>{thead}</thead><tbody>{body}{totals}</tbody></table>
-{sign}</div>"#,
+{sign}{terms}</div>"#,
         title = esc(&o.title),
         no = no_bits.join("　"),
         meta = meta,
@@ -908,6 +958,7 @@ fn one_order_doc(o: &OrderPrint, f: &DocPrintFields) -> String {
         body = body,
         totals = totals,
         sign = sign,
+        terms = terms_block,
     )
 }
 
@@ -1264,6 +1315,82 @@ mod tests {
             "未勾选字段不应出现"
         );
         assert!(html.contains("甲公司"), "公司抬头始终保留");
+    }
+
+    /// 条款区：填了就按行印、空行丢掉、没填就一个字都不印（不是印个空框）。
+    #[test]
+    fn doc_terms_print_only_what_is_filled() {
+        let one = vec![mk_order("XS010", 2)];
+
+        // 没填条款 + terms 开着（默认）：一个字都不印
+        let mut o = po();
+        assert!(o.doc_terms.is_empty());
+        let html = super::order_forms_html("甲公司", &one, &Default::default(), &o);
+        assert!(
+            !html.contains("<div class=\"dterms\">"),
+            "账套没填条款时不该留一个空框：{html}"
+        );
+
+        // 填了三条（中间夹一个空行）：印三条，空行不印
+        o.doc_terms = "1. 付款方式：预付 30%\n\n2. 交期：7 个工作日\n   \n3. 质保 12 个月".into();
+        let html = super::order_forms_html("甲公司", &one, &Default::default(), &o);
+        assert_eq!(
+            html.matches("<div class=\"dterms\">").count(),
+            1,
+            "条款区只一个"
+        );
+        assert_eq!(
+            html.matches("<div>1. 付款方式").count()
+                + html.matches("<div>2. 交期").count()
+                + html.matches("<div>3. 质保").count(),
+            3,
+            "三条条款都要印：{html}"
+        );
+        assert!(
+            !html.contains("<div></div>"),
+            "空行不该印成一个空 div：{html}"
+        );
+
+        // terms 关掉：填了也不印
+        let mut f = super::DocPrintFields::default();
+        f.terms = false;
+        let html = super::order_forms_html("甲公司", &one, &f, &o);
+        assert!(
+            !html.contains("<div class=\"dterms\">"),
+            "terms=0 时不该出现条款区"
+        );
+
+        // fields 白名单里带 terms
+        assert!(super::fields_from_tokens("no,terms").terms);
+        assert!(!super::fields_from_tokens("no,date").terms);
+    }
+
+    /// 条款占纸：一页塞不下时应该少塞一张，而不是把条款挤到下一页去。
+    #[test]
+    fn doc_terms_count_toward_page_budget() {
+        // A4 每页约 40 单位；每单 2 行 → 约 6+2+1+1 = 10 单位，三张正好一页
+        let three = vec![
+            mk_order("XS011", 2),
+            mk_order("XS012", 2),
+            mk_order("XS013", 2),
+        ];
+        let mut o = po();
+        o.doc_terms = String::new();
+        let plain =
+            super::order_forms_sized_html("甲公司", &three, &Default::default(), "a4", false, &o);
+        let plain_pages = plain.matches("class=\"page\"").count();
+
+        // 塞 30 行条款进去：每张单多占 30 单位，肯定塞不下一页
+        o.doc_terms = (1..=30)
+            .map(|i| format!("{i}. 条款"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fat =
+            super::order_forms_sized_html("甲公司", &three, &Default::default(), "a4", false, &o);
+        assert!(
+            fat.matches("class=\"page\"").count() > plain_pages,
+            "条款占纸必须算进分页预算，否则最后一张的条款会被挤到下一页"
+        );
     }
 
     #[test]

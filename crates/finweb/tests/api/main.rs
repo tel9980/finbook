@@ -262,24 +262,35 @@ async fn make_po(state: &Arc<WebState>, sid: &str) -> i64 {
 }
 
 /// 灌 n 张草稿凭证（借 1001 / 贷 2001，金额 100），期间 202601。
-async fn seed_draft_vouchers(state: &Arc<WebState>, sid: &str, n: i32) {
+/// 直接写库铺凭证，**刻意不走 HTTP**。
+///
+/// 这个助手只负责把 205 张凭证摆进账套，让分页有个纵深可测。走 HTTP 铺数据
+/// 有两个副作用：①205 次请求会撞上全局限流（4 秒内 205 个写请求 = 脚本形态），
+/// 断言红在「第 189 张应保存成功」上，与本用例要验的分页毫无关系；②就算调大
+/// 额度，205 个 HTTP 往返也要十几秒，而它验的东西一张 SQL 就能摆好。
+///
+/// 用 `vouchers::save` 而不是手写 INSERT：编号连续性、分录整表替换这些语义
+/// 由仓储层保证，测试自己拼 SQL 等于把产品逻辑复制一份来验证它。
+async fn seed_draft_vouchers(state: &Arc<WebState>, _sid: &str, n: i32) {
+    let db = state.db_for("b1").expect("打开账套失败");
+    let period = fincore::Period::from_ymm(202601);
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
     for i in 1..=n {
-        let resp = handlers::router(state.clone())
-            .oneshot(authed_post(
-                "/api/vouchers",
-                sid,
-                serde_json::json!({
-                    "id": 0, "period": 202601, "date": "2026-01-15", "word": "记",
-                    "no": i, "attachments": 0, "memo": format!("批量 {i}"),
-                    "entries": [
-                        { "line": 1, "account_code": "1001", "summary": "批量", "debit": "100", "credit": "0" },
-                        { "line": 2, "account_code": "2001", "summary": "批量", "debit": "0", "credit": "100" }
-                    ]
-                }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "第 {i} 张凭证应保存成功");
+        let mut v = fincore::Voucher::new(period, date, "记", i);
+        v.memo = format!("批量 {i}");
+        v.entries = vec![
+            {
+                let mut e = fincore::Entry::new(1, "1001", "批量");
+                e.debit = fincore::Money::parse("100").unwrap();
+                e
+            },
+            {
+                let mut e = fincore::Entry::new(2, "2001", "批量");
+                e.credit = fincore::Money::parse("100").unwrap();
+                e
+            },
+        ];
+        findb::vouchers::save(&db, &mut v).expect("铺凭证失败");
     }
 }
 

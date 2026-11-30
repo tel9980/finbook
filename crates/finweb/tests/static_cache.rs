@@ -220,3 +220,110 @@ fn service_worker_never_caches_api_or_navigation() {
         "sw.js 只处理同源请求"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 前端脚本折叠：18 个 <script> → 1 个 bundle
+// ---------------------------------------------------------------------------
+
+/// 造一个"页面引用了 3 个脚本"的静态目录。
+fn make_script_static_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().expect("建临时静态目录失败");
+    std::fs::write(
+        d.path().join("index.html"),
+        concat!(
+            "<html><body>\n",
+            r#"  <script defer src="/util.js?v={{V}}"></script>"#,
+            "\n",
+            r#"  <script defer src="/app.js?v={{V}}"></script>"#,
+            "\n",
+            r#"  <script defer src="/app-docs.js?v={{V}}"></script>"#,
+            "\n</body></html>\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(d.path().join("util.js"), "let u = 1;\n").unwrap();
+    std::fs::write(d.path().join("app.js"), "let a = 2;\n").unwrap();
+    std::fs::write(d.path().join("app-docs.js"), "let d = 3;\n").unwrap();
+    d
+}
+
+/// 首页只下发 1 个脚本：这是折叠的唯一目的（少 17 个往返）。
+#[tokio::test]
+async fn index_folds_the_script_list_into_one_bundle() {
+    let d = make_script_static_dir();
+    let (state, _books, _guard) = test_state_with_static(d.path().to_path_buf());
+    let resp = get(state, "/").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let html = String::from_utf8_lossy(&body);
+    assert_eq!(
+        html.matches("<script").count(),
+        1,
+        "首页应只剩一个脚本标签，实际：{html}"
+    );
+    assert!(
+        html.contains("/app-bundle.js?v=") && !html.contains("{{V}}"),
+        "折叠后的地址要带真实版本号：{html}"
+    );
+}
+
+/// bundle 的内容与顺序必须与页面一致，且可长缓存。
+#[tokio::test]
+async fn bundle_joins_scripts_in_page_order_and_is_cacheable() {
+    let d = make_script_static_dir();
+    let (state, _books, _guard) = test_state_with_static(d.path().to_path_buf());
+    let resp = get(state, "/app-bundle.js?v=abc123").await;
+    assert_eq!(resp.status(), StatusCode::OK, "bundle 应能取到");
+    assert!(
+        cache_control(resp.headers()).contains("immutable"),
+        "bundle 地址带版本号，内容一变 URL 就变，可长缓存"
+    );
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        ct.contains("javascript"),
+        "必须是 JS 的 MIME，否则浏览器拒绝执行，实际：{ct:?}"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let js = String::from_utf8_lossy(&body);
+    let iu = js.find("let u = 1;").expect("util.js 要拼进来");
+    let ia = js.find("let a = 2;").expect("app.js 要拼进来");
+    let id = js.find("let d = 3;").expect("app-docs.js 要拼进来");
+    assert!(iu < ia && ia < id, "拼接顺序必须与页面顺序一致：{js}");
+}
+
+/// 读不全就明确报错，绝不能发给浏览器一份半截脚本。
+#[tokio::test]
+async fn bundle_refuses_to_serve_a_partial_script_set() {
+    let d = make_script_static_dir();
+    std::fs::remove_file(d.path().join("app.js")).unwrap();
+    let (state, _books, _guard) = test_state_with_static(d.path().to_path_buf());
+    assert_eq!(
+        get(state, "/app-bundle.js?v=abc123").await.status(),
+        StatusCode::NOT_FOUND,
+        "少一个文件时必须报错：半截脚本的症状是「页面能开、点哪儿都没反应」"
+    );
+}
+
+/// 文件缺失时首页要退回 18 个标签，而不是跟着坏掉。
+#[tokio::test]
+async fn index_falls_back_to_plain_scripts_when_one_file_is_missing() {
+    let d = make_script_static_dir();
+    std::fs::remove_file(d.path().join("app-docs.js")).unwrap();
+    let (state, _books, _guard) = test_state_with_static(d.path().to_path_buf());
+    let resp = get(state, "/").await;
+    assert_eq!(resp.status(), StatusCode::OK, "首页打不开比首屏慢严重得多");
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let html = String::from_utf8_lossy(&body);
+    assert_eq!(
+        html.matches("<script").count(),
+        3,
+        "折叠不了就原样保留 3 个标签，实际：{html}"
+    );
+}

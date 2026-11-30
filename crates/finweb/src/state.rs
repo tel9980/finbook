@@ -32,6 +32,8 @@ pub struct WebState {
     pub login_limiter: LoginLimiter,
     /// 登录限流（来源 IP 维度，防同一出口跨账号扫号）
     pub login_ip_limiter: LoginLimiter,
+    /// 全局限流（会话维度，防脚本刷接口把单机 SQLite 拖死）
+    pub rate_limiter: RateLimiter,
     /// 账号库（全局账号 + 账套目录）
     pub realm: RealmDb,
     /// 用户自建账套的存放目录
@@ -64,6 +66,7 @@ impl WebState {
             sessions,
             login_limiter: LoginLimiter::new(),
             login_ip_limiter: LoginLimiter::with_max(LOGIN_IP_MAX_FAILURES),
+            rate_limiter: RateLimiter::new(),
             realm,
             books_dir,
             company: std::sync::RwLock::new(String::new()),
@@ -533,6 +536,100 @@ impl LoginLimiter {
 }
 
 impl Default for LoginLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 全局限流（会话维度令牌桶）
+// ---------------------------------------------------------------------------
+
+/// 突发容量：一屏最多能连发多少个请求。
+///
+/// 切一次视图实测会并发 10~20 个 GET（列表 + 汇总 + 下拉选项 + 权限探针），
+/// 留 100 的余量是为了「连续切几个页签」也不至于被自己拦住。
+pub const RATE_BURST: f64 = 120.0;
+/// 每秒补回的令牌数。持续 20 个/秒已经远超人工点页面的速度，
+/// 但仍在单机 SQLite 的顺序写能力之内——真正失控的是脚本刷接口。
+pub const RATE_PER_SEC: f64 = 20.0;
+/// 攒够这么多条目才做一次全局裁剪，摊薄扫描成本
+const RATE_SWEEP_MARK: usize = 2048;
+/// 限流表上界，超过直接清空（纵深防御，不能因为被刷就吃光内存）
+const RATE_MAX_TRACKED: usize = 20_000;
+
+/// 令牌桶限流：按会话（或未登录时的来源 IP）限速。
+///
+/// 为什么按会话而不是按 IP：中小企业普遍是一个公网出口 + NAT，按 IP 会让
+/// 同事之间互相拖累——一个人导出报表，全办公室一起变慢，而真正的滥用者
+/// 换个 IP 就绕过去了。会话是「一个人」的真实粒度。
+///
+/// 为什么限的是 /api/* 而不含静态资源：首页一次要下二十几个 JS/CSS，
+/// 把静态资源算进配额等于每次刷新都先消耗掉一大半预算，用户会莫名其妙
+/// 地在毫无征兆时被 429。
+pub struct RateLimiter {
+    inner: Mutex<HashMap<String, Bucket>>,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// 哪些请求要计入配额。
+///
+/// 只限 `/api/*`：首页一次要下二十几个 JS/CSS，算进去等于「刷新一下就先花掉
+/// 大半预算」，用户会觉得软件卡。健康探针必须豁免 —— 负载均衡与容器编排在
+/// 几秒一探，一旦被限流就判定实例不健康、把它摘掉，越限越糟。
+///
+/// 抽成纯函数是为了让「豁免清单」能被单测钉住：写成内联条件时，只有真的打
+/// 请求才测得到，而打请求又会被令牌回补掩盖（详见 tests/rate_limit.rs 的注释）。
+pub fn throttled_path(path: &str) -> bool {
+    path.starts_with("/api/") && path != "/api/health" && path != "/api/health/ready"
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 取一个令牌。返回 `Err(还需等待的秒数)` 表示这次要拒。
+    ///
+    /// 被拒的请求**不扣令牌**也不重置时间戳，只回报等待时间：否则
+    /// 连续重试会把桶越推越空，用户永远等不到恢复。
+    pub fn take(&self, key: &str) -> Result<(), u64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        // 条目太多先扫一遍再谈别的：一次刷 2 万个随机 key 不能让表无限长。
+        if g.len() > RATE_SWEEP_MARK {
+            g.retain(|_, b| {
+                let idle = now.duration_since(b.last).as_secs_f64();
+                b.tokens + idle * RATE_PER_SEC >= 1.0
+            });
+            if g.len() > RATE_MAX_TRACKED {
+                g.clear();
+            }
+        }
+        let b = g.entry(key.to_string()).or_insert(Bucket {
+            tokens: RATE_BURST,
+            last: now,
+        });
+        let idle = now.duration_since(b.last).as_secs_f64();
+        b.tokens = (b.tokens + idle * RATE_PER_SEC).min(RATE_BURST);
+        b.last = now;
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            Ok(())
+        } else {
+            let need = (1.0 - b.tokens) / RATE_PER_SEC;
+            Err(need.ceil().max(1.0) as u64)
+        }
+    }
+}
+
+impl Default for RateLimiter {
     fn default() -> Self {
         Self::new()
     }
@@ -1410,5 +1507,105 @@ mod tests {
         assert!(l.check("bob").is_err(), "达到阈值应拒绝");
         l.clear("bob");
         assert!(l.check("bob").is_ok(), "登录成功清零后应放行");
+    }
+
+    // ---- 全局限流 ----
+
+    /// 突发额度就是那么多：吃满之后必须开始拒，不能「反正还有余量」。
+    #[test]
+    fn rate_bucket_runs_out_after_burst() {
+        let r = RateLimiter::new();
+        let n = RATE_BURST as usize;
+        for i in 0..n {
+            assert!(r.take("s1").is_ok(), "第 {i} 个请求不该被拒");
+        }
+        let err = r.take("s1").expect_err("超过突发额度应拒绝");
+        assert!(err >= 1, "拒绝时要报清还得等几秒，否则用户只能瞎猜重试");
+    }
+
+    /// 拒不能扣令牌也不推进时间戳：否则用户连续重试会把桶越推越空，
+    /// 明明在等却永远等不到恢复——比直接报错还让人困惑。
+    #[test]
+    fn rejected_request_does_not_drain_the_bucket() {
+        let r = RateLimiter::new();
+        for _ in 0..(RATE_BURST as usize) {
+            let _ = r.take("s2");
+        }
+        let mut last = 0u64;
+        for _ in 0..20 {
+            let e = r.take("s2").expect_err("仍在冷却期");
+            assert!(e <= last.max(1), "重试次数越多，等待时间不该跟着涨");
+            last = e;
+        }
+    }
+
+    /// 不同会话互不牵连：一个人刷爆自己那份额度，别人照常能用。
+    #[test]
+    fn rate_buckets_are_independent_per_session() {
+        let r = RateLimiter::new();
+        for _ in 0..(RATE_BURST as usize) {
+            let _ = r.take("noisy");
+        }
+        assert!(r.take("noisy").is_err());
+        assert!(r.take("quiet").is_ok(), "别人刷爆额度不该殃及我");
+    }
+
+    /// 令牌会随时间补回来：等够了就该放行，不能一次性把会话永久拉黑。
+    #[test]
+    fn tokens_refill_over_time() {
+        let r = RateLimiter::new();
+        for _ in 0..(RATE_BURST as usize) {
+            let _ = r.take("s3");
+        }
+        assert!(r.take("s3").is_err());
+        // 直接把桶的时间往前拨，等价于「等了一会儿」，不靠 sleep 硬等
+        {
+            let mut g = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = g.get_mut("s3") {
+                b.last -= std::time::Duration::from_secs(2);
+            }
+        }
+        assert!(r.take("s3").is_ok(), "补令牌后应放行");
+    }
+
+    /// 上界兜底：灌超过 MAX_TRACKED 的键不能让表无限长。
+    #[test]
+    fn throttled_path_lets_static_and_probes_through() {
+        // 静态资源：一次首页要下二十几个，算进配额就等于「刷新一下先花掉大半预算」
+        for p in [
+            "/",
+            "/app.js",
+            "/app-docs.js",
+            "/styles.css",
+            "/favicon.ico",
+            "/manifest.json",
+        ] {
+            assert!(!throttled_path(p), "静态资源不该计入配额：{p}");
+        }
+        // 健康探针：编排系统几秒一探，被限流就判定实例不健康、把它摘掉
+        for p in ["/api/health", "/api/health/ready"] {
+            assert!(!throttled_path(p), "健康探针必须豁免：{p}");
+        }
+        // 业务接口一律计入
+        for p in [
+            "/api/periods",
+            "/api/vouchers",
+            "/api/login",
+            "/api/invoices/1/attachments",
+        ] {
+            assert!(throttled_path(p), "业务接口必须计入配额：{p}");
+        }
+        // 前缀不同不算（/apiary 不是 /api/ 下面的东西）
+        assert!(!throttled_path("/apiary/x"), "只有 /api/ 前缀才算");
+    }
+
+    #[test]
+    fn rate_table_stays_bounded() {
+        let r = RateLimiter::new();
+        for i in 0..(RATE_MAX_TRACKED + 500) {
+            let _ = r.take(&format!("k{i}"));
+        }
+        let len = r.inner.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(len <= RATE_MAX_TRACKED, "限流表不该被灌爆，实测 {len} 条");
     }
 }

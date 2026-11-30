@@ -3947,3 +3947,410 @@ async fn quotation_line_margin_over_http_masks_cost_for_non_cost_roles() {
             .is_some()
     );
 }
+
+/// P2-7：账套参数里填了「单据固定条款」，报价单套打就必须把它印在底部；
+/// 没填条款时一个字都不印（不是印一个空框）；`terms=0` 可以显式关掉。
+#[tokio::test]
+async fn quotation_print_carries_doc_terms_from_book_options() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/dashboard", &sid))
+        .await
+        .unwrap();
+    let dash: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let cur_ymm: i32 = dash["current_period"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .parse()
+        .unwrap();
+    let d = format!("{}-21", dash["current_period"].as_str().unwrap());
+
+    // 一张最简报价单
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/quote",
+            &sid,
+            serde_json::json!({
+                "id": 0, "period": cur_ymm, "date": d, "customer_code": "C01",
+                "customer_name": "客户甲", "status": "draft", "prepared_by": "",
+                "memo": "", "round_to": "0.01",
+                "lines": [{
+                    "item_code": "MB31", "item_name": "支件", "spec": "1250*250*3",
+                    "qty": "300", "unit_price": "0.2808", "tax_rate": "0.13",
+                    "tax_incl": false
+                }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "存报价单");
+    let qid = serde_json::from_str::<serde_json::Value>(&body_string(resp).await).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 账套里还没有条款 → 打印不该出现条款区
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            &format!("/api/sales/quote/print-form?ids={qid}"),
+            &sid,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(
+        !html.contains("<div class=\"dterms\">"),
+        "账套没填条款时不该印出空条款框"
+    );
+
+    // 填上条款（两行）再打印 → 两行都要出现
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/options", &sid))
+        .await
+        .unwrap();
+    let mut opts: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    opts["print"]["doc_terms"] = serde_json::json!("1. 预付 30%\n2. 交期 7 个工作日");
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_put("/api/options", &sid, opts))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "条款应能存进账套参数");
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            &format!("/api/sales/quote/print-form?ids={qid}"),
+            &sid,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(html.contains("dterms"), "填了条款就该印出来：{html}");
+    assert!(html.contains("预付 30%"), "第一条条款没印出来：{html}");
+    assert!(
+        html.contains("交期 7 个工作日"),
+        "第二条条款没印出来（换行被吃了？）：{html}"
+    );
+
+    // terms=0 显式关掉
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            &format!("/api/sales/quote/print-form?ids={qid}&terms=0"),
+            &sid,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(
+        !html.contains("<div class=\"dterms\">"),
+        "terms=0 时不该出现条款区：{html}"
+    );
+}
+
+/// P2-8：报价工作台一屏 —— 最近报价 + 历史成交 + 当前成本，一次取回。
+/// 价格权限与成本权限各自独立掩码；单据号/日期永远保留（业务员得能说出是哪张单）。
+#[tokio::test]
+async fn quote_workbench_gives_three_faces_and_masks_prices_and_cost() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/dashboard", &sid))
+        .await
+        .unwrap();
+    let dash: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let cur_ymm: i32 = dash["current_period"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .parse()
+        .unwrap();
+    let d = format!("{}-22", dash["current_period"].as_str().unwrap());
+
+    // 给物料挂一个参考成本 —— 否则低成本为零，掩不掩码看起来都一样，
+    // 「无成本权限不掩码」这个变异就会被放过（实测真放过过一次）。
+    {
+        let db = state.db_for("b1").expect("取账套库");
+        db.conn()
+            .execute(
+                "INSERT INTO aux_entity(kind,code,name,disabled,props_json,memo) \
+                 VALUES('item','WQ01','工作台物料',0,?1,'') \
+                 ON CONFLICT(kind,code) DO UPDATE SET props_json=?1",
+                rusqlite::params![r#"{"ref_cost":"1.00"}"#],
+            )
+            .expect("挂参考成本");
+    }
+
+    // 一张报价单
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/quote",
+            &sid,
+            serde_json::json!({
+                "id": 0, "period": cur_ymm, "date": d, "customer_code": "C01",
+                "customer_name": "客户甲", "status": "draft", "prepared_by": "",
+                "memo": "", "round_to": "0.01", "valid_until": "2020-01-01",
+                "lines": [{
+                    "item_code": "WQ01", "item_name": "工作台物料", "spec": "1250*250*3",
+                    "qty": "300", "unit_price": "1.23", "tax_rate": "0.13",
+                    "tax_incl": false
+                }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "存报价单");
+
+    // 老板视角：三个面都在，价格可见
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            "/api/sales/quote/workbench?customer=C01&item=WQ01",
+            &sid,
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["customer_name"], "客户甲", "{b}");
+    assert_eq!(
+        v["recent"][0]["customer_name"], "客户甲",
+        "每条最近报价也要带客户名（空着只剩编码，接电话时认不出是谁）：{b}"
+    );
+    let recent = v["recent"].as_array().expect("recent 必须是数组");
+    assert_eq!(recent.len(), 1, "刚存的一张报价单要在：{b}");
+    assert_eq!(recent[0]["item_code"], "WQ01");
+    assert_eq!(money_num(recent[0]["unit_price"].as_str().unwrap()), 1.23);
+    assert!(
+        recent[0]["expired"].as_bool().unwrap(),
+        "valid_until 2020-01-01 必须标成过期：{b}"
+    );
+    assert!(
+        v["warns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("已过有效期")),
+        "过期要在 warns 里说清：{b}"
+    );
+    let costs = v["costs"].as_array().expect("costs 必须是数组");
+    let boss_cost = costs
+        .iter()
+        .find(|c| c["item_code"] == "WQ01")
+        .expect("成本面要含这个物料");
+    assert_eq!(
+        money_num(boss_cost["cost"].as_str().unwrap()),
+        1.0,
+        "有成本权限时成本要出真数（挂的参考成本 1.00）：{b}"
+    );
+
+    // 建一个只有订单操作、没有价格/成本权限的账号。
+    // 账号必须先在平台身份库开通，`/api/users` 只把已有平台账号绑进账套。
+    state
+        .realm
+        .create_user(
+            "quoteless",
+            "报价员",
+            "Test12345",
+            false,
+            false,
+            &fincore::user::PasswordPolicy::default(),
+        )
+        .expect("建平台账号失败");
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/users",
+            &sid,
+            serde_json::json!({
+                "username": "quoteless", "display_name": "报价员",
+                "password": "", "role": "order_clerk",
+                "deny_perms": ["price_view", "cost_ops"],
+                "must_change_pwd": false
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    let (st, clerk) = login(&state, "quoteless", "Test12345").await;
+    assert_eq!(st, StatusCode::OK);
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/change-password",
+            &clerk,
+            serde_json::json!({ "old": "Test12345", "new": "Pass123456" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(select_book(&state, &clerk, "b1").await, StatusCode::OK);
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            "/api/sales/quote/workbench?customer=C01&item=WQ01",
+            &clerk,
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let r = &v["recent"][0];
+    assert_eq!(
+        money_num(r["unit_price"].as_str().unwrap()),
+        0.0,
+        "无价格权限时单价必须置零：{b}"
+    );
+    assert_eq!(money_num(r["total_incl"].as_str().unwrap()), 0.0);
+    assert!(
+        !r["no"].as_str().unwrap_or("").is_empty(),
+        "单据号不泄露价格，必须留着（业务员要说得出是哪张单）：{b}"
+    );
+    let c = v["costs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["item_code"] == "WQ01")
+        .expect("成本面仍在");
+    assert_eq!(
+        money_num(c["cost"].as_str().unwrap()),
+        0.0,
+        "无成本权限时成本必须置零：{b}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 发票附件（v1.8.135，schema v64）
+// ---------------------------------------------------------------------------
+
+/// multipart 把一份文件挂到发票上
+fn attach_upload(sid: &str, invoice_id: i64, filename: &str, data: &[u8]) -> Request<Body> {
+    let boundary = "----finbookinvoiceattach";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    payload.extend_from_slice(data);
+    payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Request::builder()
+        .method("POST")
+        .uri(format!("/api/invoices/{invoice_id}/attachments"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header(header::COOKIE, sid)
+        .body(Body::from(payload))
+        .unwrap()
+}
+
+/// 发票原件：上传 → 列表 → 下载 → 删除，走真实 HTTP。
+///
+/// 这条链路以前根本不存在：`attachment.voucher_id` 是 NOT NULL 外键，
+/// 发票想挂个电子发票 PDF 插不进去，用户只能把原件存在自己电脑里。
+#[tokio::test]
+async fn invoice_attachment_roundtrip_over_http() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+
+    // 先建一张发票（列表接口只有一条路：POST /api/invoices）
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/invoices",
+            &sid,
+            serde_json::json!({
+                "id": 0, "kind": "in", "code": "044001900111", "number": "80818283",
+                "date": "2026-01-20", "buyer": "甲公司", "seller": "乙公司",
+                "amount_tax": "113", "amount": "100", "tax": "13", "tax_rate": "0.13",
+                "status": "pending", "memo": ""
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "建发票");
+    let iid = serde_json::from_str::<serde_json::Value>(&body_string(resp).await).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 上传
+    let resp = handlers::router(state.clone())
+        .oneshot(attach_upload(&sid, iid, "evat.pdf", b"%PDF-1.4 invoice"))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "上传发票原件：{b}");
+    let aid = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 列表
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            &format!("/api/invoices/{iid}/attachments"),
+            &sid,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "应有 1 个附件：{list}");
+    assert_eq!(list[0]["name"], serde_json::json!("evat.pdf"));
+    assert_eq!(list[0]["invoice_id"], serde_json::json!(iid));
+    assert!(
+        list[0]["voucher_id"].is_null(),
+        "挂发票的附件凭证列必须是 null：{list}"
+    );
+
+    // 下载（同一个 /api/attachments/:id 入口，靠 owner 列分流鉴权）
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(&format!("/api/attachments/{aid}"), &sid))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_string(resp).await, "%PDF-1.4 invoice");
+
+    // 删除
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/attachments/{aid}"))
+        .header(header::COOKIE, &sid)
+        .body(Body::empty())
+        .unwrap();
+    let resp = handlers::router(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "删除发票附件应成功");
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            &format!("/api/invoices/{iid}/attachments"),
+            &sid,
+        ))
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert!(list.as_array().unwrap().is_empty(), "删完应为空：{list}");
+}
+
+/// 给不存在的发票传附件要给出「发票不存在」，而不是 SQLite 的外键原文。
+#[tokio::test]
+async fn invoice_attachment_rejects_missing_invoice() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(attach_upload(&sid, 99999, "x.pdf", b"%PDF"))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert!(
+        st == StatusCode::NOT_FOUND || st == StatusCode::BAD_REQUEST,
+        "不存在要报 404/400，实际 {st}：{b}"
+    );
+    assert!(b.contains("发票不存在"), "要说清是什么不存在：{b}");
+}

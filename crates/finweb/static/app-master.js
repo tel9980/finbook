@@ -978,6 +978,7 @@ async function viewOptions(main) {
     orientation: "auto", font_pt: 11, margin_mm: 12,
     show_company: true, show_printed_at: true, show_page_no: true, show_signatures: true,
     sign_line: "制表：　　　　　审核：　　　　　负责人：",
+    doc_terms: "",
     // 套打纸型：凭证/账簿缺省 A4，单据缺省「跟随模板（空串）」
     voucher_paper: "A4", ledger_paper: "A4", doc_paper: "",
   }, o.print || {});
@@ -1052,6 +1053,7 @@ async function viewOptions(main) {
         <label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="op-print-sign" ${p.show_signatures ? "checked" : ""} />落款</label>
       </div>
       <div class="field"><label>落款文字（制表 / 审核 / 负责人，可自行改）</label><input id="op-print-signline" value="${esc(p.sign_line)}" /></div>
+      <div class="field"><label>单据固定条款（一行一条，印在单据底部；报价单/订单打印时带上）</label><textarea id="op-print-terms" rows="4" style="width:100%;max-width:640px" placeholder="例：&#10;1. 付款方式：预付 30%，余款发货前付清&#10;2. 交期：下单后 7 个工作日&#10;3. 报价含税，运费另计&#10;4. 质保期 12 个月">${esc(p.doc_terms || "")}</textarea></div>
       <div class="field" style="display:flex;gap:20px;flex-wrap:wrap;align-items:end">
         <label>套打偏移 左右 <input id="op-print-ox" type="number" min="-20" max="20" value="${pOx}" style="width:64px" /> mm</label>
         <label>上下 <input id="op-print-oy" type="number" min="-20" max="20" value="${pOy}" style="width:64px" /> mm</label>
@@ -1156,6 +1158,7 @@ async function viewOptions(main) {
         show_page_no: $("#op-print-pageno").checked,
         show_signatures: $("#op-print-sign").checked,
         sign_line: $("#op-print-signline").value,
+        doc_terms: $("#op-print-terms").value,
         offset_x_mm: clampI16($("#op-print-ox").value, p.offset_x_mm),
         offset_y_mm: clampI16($("#op-print-oy").value, p.offset_y_mm),
         voucher_paper: $("#op-print-vpaper").value,

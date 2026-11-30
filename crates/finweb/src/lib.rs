@@ -4,6 +4,7 @@
 //! - lib 导出路由、状态、DTO，供集成测试（tests/api.rs）直接引用；
 //! - bin（main.rs）只负责启动参数与进程生命周期。
 
+pub mod bundle;
 pub mod dto;
 pub mod handlers;
 pub mod logging;

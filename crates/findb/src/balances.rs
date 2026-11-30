@@ -203,6 +203,13 @@ pub struct BalanceSnapshot {
     rows: BTreeMap<Key, BalanceRow>,
     /// (科目, 辅助核算) → 数量行
     qtys: BTreeMap<Key, QtyRow>,
+    /// **按科目编码预聚合的数量：自身 + 全部下级合计**（同 `by_code` 的道理）。
+    ///
+    /// 没有它的话，`for_account` 走完 `by_code` 的快路径后还得为**每一个**科目
+    /// 线性扫一遍 `qtys` 去判断「有没有数量账」——科目表几百行、数量行几千条，
+    /// 一次余额表就成了 O(科目 × 数量行)。实测演示账 202611 的利润表
+    /// （`profit_sheet::report` 逐科目调 `for_account`）因此慢了三倍。
+    qty_by_code: BTreeMap<String, QtyRow>,
     /// **按科目编码的预聚合：自身 + 全部下级合计**。
     /// 科目编码是层级前缀（`1002` ⊃ `100201` ⊃ `10020101`），
     /// 在 `load()` 末尾按编码排序后用栈做一次"前缀累加"得到。
@@ -495,11 +502,34 @@ impl BalanceSnapshot {
             }
         }
 
+        // ── 数量账也做一次同样的前缀预聚合（理由见 `qty_by_code` 字段注释）。
+        // 先聚合同一 code 的所有 aux 维度 → 该 code 的直接数量，
+        // 再按 code 降序把子级加到父级上。
+        let mut qty_by_code: BTreeMap<String, QtyRow> = BTreeMap::new();
+        for ((code, _aux_key), q) in &qtys {
+            let e = qty_by_code.entry(code.clone()).or_default();
+            e.begin += q.begin;
+            e.in_qty += q.in_qty;
+            e.out_qty += q.out_qty;
+        }
+        let qty_codes: Vec<String> = qty_by_code.keys().cloned().collect();
+        for code in qty_codes.into_iter().rev() {
+            if let Some(parent) = find_parent(&code, &qty_by_code) {
+                let child = qty_by_code.get(&code).copied().unwrap_or_default();
+                if let Some(parent_row) = qty_by_code.get_mut(&parent) {
+                    parent_row.begin += child.begin;
+                    parent_row.in_qty += child.in_qty;
+                    parent_row.out_qty += child.out_qty;
+                }
+            }
+        }
+
         Ok(Self {
             from: q.from,
             to: q.to,
             rows,
             qtys,
+            qty_by_code,
             by_code,
             chart,
         })
@@ -644,18 +674,11 @@ impl BalanceSnapshot {
             if let Some(agg) = self.by_code.get(code) {
                 let mut r = agg.clone();
                 r.account_code = code.to_string(); // 保证返回的 account_code 与查询一致
-                                                   // 数量账：by_code 不存 qty，需从 rows 聚合（仅在需要 qty 时）
-                if self.qtys.iter().any(|((c, _), _)| c.starts_with(code)) {
-                    let mut qr = QtyRow::default();
-                    for ((c, _ak), q) in &self.qtys {
-                        if c.starts_with(code) {
-                            qr.begin += q.begin;
-                            qr.in_qty += q.in_qty;
-                            qr.out_qty += q.out_qty;
-                        }
-                    }
+                                                   // 数量账：by_code 不存 qty，从 `qty_by_code` 一次查表取
+                                                   // 「自身 + 全部下级」的合计（O(log R)）。
+                if let Some(qr) = self.qty_by_code.get(code) {
                     if !qr.is_zero() {
-                        r.qty = Some(qr);
+                        r.qty = Some(*qr);
                     }
                 }
                 return r;
@@ -1768,6 +1791,14 @@ pub fn multi_column(
 /// 非 ASCII 编码；按字节 `&code[..len]` 会切在 UTF-8 字符中间直接 panic，
 /// 而且这个 panic 发生在每次报表取数时，等于账套被一条坏数据打崩。
 fn find_parent_code(code: &str, map: &BTreeMap<String, BalanceRow>) -> Option<String> {
+    find_parent(code, map)
+}
+
+/// 在任意 `编码 → 值` 的表里找当前编码的最长真前缀（父级）。
+///
+/// 金额表（`by_code`）和数量表（`qty_by_code`）都要做同一件事的前缀累加，
+/// 抄一份实现迟早会有一边漏掉 UTF-8 边界处理，所以抽成泛型。
+fn find_parent<K>(code: &str, map: &BTreeMap<String, K>) -> Option<String> {
     for (idx, _) in code.char_indices().rev() {
         if idx == 0 {
             continue;
@@ -2347,6 +2378,43 @@ mod tests {
         let snap = BalanceSnapshot::load(&db, &BalanceQuery::period(p)).unwrap();
         let r = snap.for_account("140501", None);
         assert_eq!(r.qty.unwrap().end(), Money::parse("10").unwrap());
+    }
+
+    /// 数量账要像金额一样往上卷：下级录了 10 个，查上级 `1405` 也得看到 10 个。
+    ///
+    /// 原来 `for_account` 的快路径是「逐个科目线性扫一遍 `qtys` 判断有没有数量」，
+    /// 代码注释写着 O(log R) 查表、实际是 O(科目 × 数量行)。改成预聚合之后，
+    /// 这条用例守住「快路径仍然能卷出父级数量」——否则改成一次查表很容易
+    /// 退化成「只返回自身那一层」，页面上就是上级科目一片空白。
+    #[test]
+    fn qty_rolls_up_to_parent_code() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let mut v = Voucher::new(p, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), "记", 1);
+        let mut e1 = Entry {
+            debit: Money::parse("1000").unwrap(),
+            qty: Some(Money::parse("10").unwrap()),
+            price: Some(Money::parse("100").unwrap()),
+            ..Entry::new(1, "140501", "购入")
+        };
+        fill_required(&db, &mut e1);
+        let mut e2 = Entry {
+            credit: Money::parse("1000").unwrap(),
+            ..Entry::new(2, "1001", "购入")
+        };
+        fill_required(&db, &mut e2);
+        v.push_entry(e1);
+        v.push_entry(e2);
+        let id = vouchers::save(&db, &mut v).unwrap();
+        vouchers::post(&db, id, "王五").unwrap();
+
+        let snap = BalanceSnapshot::load(&db, &BalanceQuery::period(p)).unwrap();
+        let parent = snap.for_account("1405", None);
+        let q = parent.qty.expect("上级科目应该卷出下级录的数量");
+        assert_eq!(q.in_qty, Money::parse("10").unwrap());
+        assert_eq!(q.end(), Money::parse("10").unwrap());
+        // 没有数量账的科目不能凭空长出一个 qty
+        assert!(snap.for_account("1001", None).qty.is_none());
     }
 
     #[test]

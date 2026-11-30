@@ -120,6 +120,20 @@ impl From<DbError> for FinError {
 /// 结果别名
 pub type DbResult<T> = Result<T, DbError>;
 
+/// 单据类列表的一屏上限。
+///
+/// 抄表、对账单、银行流水、加工单、落地成本、勾对批次这六类单据会随使用
+/// 无限增长，而界面一屏最多看几十行。上限放在这里统一，是为了让每个列表
+/// 接口用同一个数字，而不是各写各的 500 / 1000 / 2000——同一个人在不同
+/// 页面看到「到底有几张单」对不上，比慢一点难查得多。
+pub const LIST_MAX: i64 = 1000;
+
+/// 把调用方给的 limit 收敛到 `[1, LIST_MAX]`；`None` 表示确实要整本账
+/// （只有汇总、对账这类"少一环就错"的地方才该传 None）。
+pub fn clamp_limit(limit: Option<i64>) -> Option<i64> {
+    limit.map(|n| n.clamp(1, LIST_MAX))
+}
+
 /// 能借出一个 `&Connection` 的对象：`Db` 本身，以及调用方已开启的
 /// `rusqlite::Transaction`。
 ///

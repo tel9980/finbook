@@ -39,7 +39,7 @@ use crate::DbError;
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 63;
+pub const SCHEMA_VERSION: i64 = 64;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -243,7 +243,10 @@ CREATE TABLE IF NOT EXISTS voucher_template (
 -- 凭证附件（扫描件 / 电子发票 / 合同）
 CREATE TABLE IF NOT EXISTS attachment (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    voucher_id  INTEGER NOT NULL REFERENCES voucher(id) ON DELETE CASCADE,
+    -- v64 之前只给凭证挂附件，voucher_id 是 NOT NULL 的；发票也要挂附件，
+    -- 于是它变成可空，并加了 invoice_id —— 两条 owner 列最多有一条非空。
+    voucher_id  INTEGER REFERENCES voucher(id) ON DELETE CASCADE,
+    invoice_id  INTEGER REFERENCES invoice(id) ON DELETE CASCADE,
     name        TEXT NOT NULL,
     kind        TEXT NOT NULL DEFAULT '',   -- 扩展名或 MIME 简写
     size        INTEGER NOT NULL DEFAULT 0,
@@ -2695,6 +2698,8 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             migrate_v62(conn)?;
             // v63：按吨记价的折算系数统一成「米重 kg/支」（纯数据迁移，无加列）
             migrate_v63(conn)?;
+            // v64：附件扩到能挂发票（重建表：voucher_id 变可空 + 加 invoice_id）
+            migrate_v64(conn)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -2849,6 +2854,46 @@ fn migrate_v57(conn: &Connection) -> Result<(), DbError> {
 /// 已经按吨录成 0.000158 这种量级的（< 1 且有 6 位以上小数）就地 ×1000 换成 kg，
 /// 数量级明显不是米的（>= 1）保持原样不动 —— 那是别的口径的系数或历史脏数据，
 /// 猜错了会静默差 1000 倍，宁可留着让人在界面上核对。
+/// v63 → v64：附件从「只能挂凭证」扩到「也能挂发票」。
+///
+/// `voucher_id` 原来是 `NOT NULL REFERENCES voucher(id)`，发票想挂附件根本
+/// 插不进去（voucher_id 填 0 会被外键直接挡掉）。SQLite 不支持 ALTER 改约束，
+/// 只能重建表：`voucher_id` 变可空，另加 `invoice_id`（同样级联）。
+///
+/// 两条 owner 列**最多一条非空**，由 `attach::add_*` 保证；数据库层不设
+/// CHECK —— 老账套里 voucher_id 全有值，加 CHECK 会让重建时 INSERT 全部失败。
+fn migrate_v64(conn: &Connection) -> Result<(), DbError> {
+    // 幂等判据：invoice_id 这一列在不在（新表必有，老表必无）
+    if column_exists(conn, "attachment", "invoice_id")? {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TABLE attachment_new (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            voucher_id  INTEGER REFERENCES voucher(id) ON DELETE CASCADE,
+            invoice_id  INTEGER REFERENCES invoice(id) ON DELETE CASCADE,
+            name        TEXT NOT NULL,
+            kind        TEXT NOT NULL DEFAULT '',
+            size        INTEGER NOT NULL DEFAULT 0,
+            sha256      TEXT NOT NULL DEFAULT '',
+            inline      INTEGER NOT NULL DEFAULT 1,
+            data        BLOB,
+            path        TEXT,
+            added_by    TEXT NOT NULL DEFAULT '',
+            added_at    TEXT NOT NULL DEFAULT ''
+         );
+         INSERT INTO attachment_new(
+            id,voucher_id,invoice_id,name,kind,size,sha256,inline,data,path,added_by,added_at)
+         SELECT id,voucher_id,NULL,name,kind,size,sha256,inline,data,path,added_by,added_at
+           FROM attachment;
+         DROP TABLE attachment;
+         ALTER TABLE attachment_new RENAME TO attachment;
+         CREATE INDEX IF NOT EXISTS idx_attach_voucher ON attachment(voucher_id);
+         CREATE INDEX IF NOT EXISTS idx_attach_invoice ON attachment(invoice_id);",
+    )?;
+    Ok(())
+}
+
 fn migrate_v63(conn: &Connection) -> Result<(), DbError> {
     let mut rows: Vec<(i64, String)> = Vec::new();
     {
@@ -3158,6 +3203,98 @@ mod tests {
              整个 init 事务回滚 → 迁移静默不生效。\n\
              正确做法：把索引建在 init 里、migrate_generic(MIGRATE_V35) 之后。"
         );
+    }
+
+    /// **v64 专项**：附件表从「只能挂凭证」重建成「凭证或发票」。
+    ///
+    /// `SQLite` 不支持 ALTER 改 NOT NULL / 加外键，所以 v64 是重建表。
+    /// 重建最容易出的两种事故，都由这条用例守：
+    /// ①`INSERT INTO attachment_new SELECT ...` 的列序或列数对不上 → 存量附件
+    ///   全部丢失（用户眼里是「我的扫描件都没了」）；
+    /// ②重建后忘了补索引 → 每次查凭证附件全表扫描（附件多了会明显卡）。
+    #[test]
+    fn v64_rebuilds_attachment_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(DDL).unwrap();
+        // 造一张「v63 形态」的附件表：voucher_id NOT NULL、没有 invoice_id
+        conn.execute_batch(
+            "DROP TABLE attachment;
+             CREATE TABLE attachment (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                voucher_id  INTEGER NOT NULL REFERENCES voucher(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                kind        TEXT NOT NULL DEFAULT '',
+                size        INTEGER NOT NULL DEFAULT 0,
+                sha256      TEXT NOT NULL DEFAULT '',
+                inline      INTEGER NOT NULL DEFAULT 1,
+                data        BLOB,
+                path        TEXT,
+                added_by    TEXT NOT NULL DEFAULT '',
+                added_at    TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX idx_attach_voucher ON attachment(voucher_id);
+             INSERT INTO voucher(id,period,date,word,no,attachments,status,prepared_by,
+                created_at,updated_at)
+             VALUES(7,202601,'2026-01-05','记',1,1,'posted','u','','');
+             INSERT INTO attachment(voucher_id,name,kind,size,sha256,inline,data,path,
+                added_by,added_at)
+             VALUES(7,'scan.png','png',3,'abc',1,X'010203',NULL,'u','2026-01-06');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "attachment", "invoice_id").unwrap());
+
+        migrate_v64(&conn).expect("附件表重建必须成功");
+
+        // ①数据没丢
+        let (name, size, data): (String, i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT name,size,data FROM attachment WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "scan.png", "存量附件名不能变");
+        assert_eq!(size, 3);
+        assert_eq!(data, vec![1u8, 2, 3], "内联内容必须原样搬过来");
+        let vid: Option<i64> = conn
+            .query_row("SELECT voucher_id FROM attachment WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(vid, Some(7), "原来的凭证归属要保留");
+        let iid: Option<i64> = conn
+            .query_row("SELECT invoice_id FROM attachment WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(iid, None, "老附件不该凭空挂上一张发票");
+
+        // ②invoice_id 可空、voucher_id 也可空（发票侧要能插进去）
+        conn.execute(
+            "INSERT INTO attachment(voucher_id,invoice_id,name,kind,size,sha256,inline,
+                data,path,added_by,added_at)
+             VALUES(NULL,NULL,'x.pdf','pdf',1,'d',1,X'00',NULL,'u','')",
+            [],
+        )
+        .unwrap();
+
+        // ③两条索引都要在
+        let idxs = indexes_of(&conn, "attachment");
+        assert!(
+            idxs.iter().any(|i| i == "idx_attach_voucher"),
+            "凭证侧索引不能丢：{idxs:?}"
+        );
+        assert!(
+            idxs.iter().any(|i| i == "idx_attach_invoice"),
+            "发票侧索引必须建：{idxs:?}"
+        );
+
+        // ④幂等：再跑一次不报错、不重复搬
+        migrate_v64(&conn).expect("重复迁移必须幂等");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attachment", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "幂等重跑不能复制行");
     }
 
     /// **规则 2（动态）**：缺了 `MIGRATE_V35` 全部列的存量账套，跑 `init` 必须

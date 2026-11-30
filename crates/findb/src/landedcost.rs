@@ -664,10 +664,16 @@ pub fn get(db: &Db, id: i64) -> DbResult<Option<LandedCost>> {
     Ok(Some(lc))
 }
 
-pub fn list(db: &Db, period: Period) -> DbResult<Vec<LandedCost>> {
-    let mut stmt = db
-        .conn()
-        .prepare("SELECT id FROM landed_cost WHERE period=?1 ORDER BY date DESC, id DESC")?;
+/// 本期落地成本单。`limit` 为 `None` 表示整期（成本重算要全），
+/// 数字只取前 N 张（界面列表）。
+pub fn list(db: &Db, period: Period, limit: Option<i64>) -> DbResult<Vec<LandedCost>> {
+    let cap = crate::clamp_limit(limit);
+    let mut sql =
+        "SELECT id FROM landed_cost WHERE period=?1 ORDER BY date DESC, id DESC".to_string();
+    if let Some(n) = cap {
+        sql.push_str(&format!(" LIMIT {n}"));
+    }
+    let mut stmt = db.conn().prepare(&sql)?;
     let ids: Vec<i64> = stmt
         .query_map([period.ymm()], |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;

@@ -80,7 +80,7 @@ impl ArapReconView {
 
     fn reload(&mut self, ctx: &mut AppCtx<'_>) {
         let kind = self.kind();
-        match arap_recon::list(ctx.db(), Some(kind), None) {
+        match arap_recon::list(ctx.db(), Some(kind), None, None) {
             Ok(bs) => {
                 self.batches = bs;
                 let keep = self

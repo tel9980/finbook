@@ -247,7 +247,13 @@ pub fn add(db: &Db, r: &mut Reading, who: &str) -> DbResult<i64> {
 }
 
 /// 列出台账：可按期间、按电/水过滤，最近的排在前面
-pub fn list(db: &Db, period: Option<i32>, kind: Option<&str>) -> DbResult<Vec<Reading>> {
+/// 抄表记录。`limit` 为 `None` 表示整本账（分摊电费要全），数字只取前 N 条。
+pub fn list(
+    db: &Db,
+    period: Option<i32>,
+    kind: Option<&str>,
+    limit: Option<i64>,
+) -> DbResult<Vec<Reading>> {
     let mut sql = format!("SELECT {COLS} FROM meter_reading WHERE 1=1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(p) = period {
@@ -261,6 +267,9 @@ pub fn list(db: &Db, period: Option<i32>, kind: Option<&str>) -> DbResult<Vec<Re
         }
     }
     sql.push_str(" ORDER BY read_date DESC, id DESC");
+    if let Some(n) = crate::clamp_limit(limit) {
+        sql.push_str(&format!(" LIMIT {n}"));
+    }
     let mut st = db.conn().prepare(&sql)?;
     let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
     let rows = st
@@ -332,7 +341,7 @@ pub fn summary(
         balance: acc.end_dir_amount().1,
         ..Default::default()
     };
-    for r in list(db, Some(period.ymm()), kind)? {
+    for r in list(db, Some(period.ymm()), kind, None)? {
         if r.is_closed() {
             continue;
         }
@@ -365,7 +374,7 @@ pub fn close(
     let mut tax = Money::ZERO;
     let mut gross = Money::ZERO;
     let mut ids: Vec<i64> = Vec::new();
-    for r in list(db, Some(period.ymm()), kind)? {
+    for r in list(db, Some(period.ymm()), kind, None)? {
         if r.is_closed() {
             continue;
         }

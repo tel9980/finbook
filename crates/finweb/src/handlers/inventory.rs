@@ -1086,7 +1086,9 @@ pub(super) async fn list_landed_cost(
     user.require(Perm::Report)?;
     let db = &user.db;
     let period = query_period(&state, &user, &q);
-    let rows = findb::landedcost::list(db, period)?;
+    // 下面三个合计是把 rows 全加起来得到的，因此这里必须取整期：
+    // 截断会让"附加成本合计"少算几张单而看不出任何异常。
+    let rows = findb::landedcost::list(db, period, None)?;
     Ok(Json(json!({
         "period": period_to_str(period),
         "rows": rows.iter().map(lc_json).collect::<Vec<_>>(),

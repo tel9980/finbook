@@ -1,6 +1,9 @@
-//! 凭证附件
+//! 凭证 / 发票附件
 //!
 //! 会计的原始凭证要留存——发票扫描件、合同 PDF、银行回单。
+//! v64 起一条附件可以挂凭证，也可以挂发票（`voucher_id` / `invoice_id`
+//! 最多一条非空）：此前只有 `voucher_id` 且 NOT NULL，发票想挂个电子发票
+//! PDF 根本插不进去，只能先随便建张凭证——没人会这么干，于是发票永远缺原件。
 //! 设计上做了个取巧：小于 256KB 的内联存进 SQLite（备份账套时一个文件带走），
 //! 大文件落到账套同目录的 `.attachments/` 里只存相对路径。
 //! 代价是大文件不会跟着账套文件一起复制，所以导出备份时得连目录一起打包。
@@ -31,7 +34,10 @@ pub const DIR_NAME: &str = ".attachments";
 #[derive(Clone, Debug)]
 pub struct Attachment {
     pub id: i64,
-    pub voucher_id: i64,
+    /// 所属凭证；挂发票时为 None（与 `invoice_id` 互斥）
+    pub voucher_id: Option<i64>,
+    /// 所属发票；挂凭证时为 None（与 `voucher_id` 互斥）
+    pub invoice_id: Option<i64>,
     pub name: String,
     /// 扩展名或 MIME 简写
     pub kind: String,
@@ -69,21 +75,25 @@ impl Attachment {
 }
 
 fn map(r: &rusqlite::Row) -> rusqlite::Result<Attachment> {
+    // 列序见 COLS：id,voucher_id,invoice_id,name,kind,size,sha256,inline,data,path,added_by,added_at
+    // data 在 BLOB 列上，仅 read() 单独取，这里跳过。
     Ok(Attachment {
         id: r.get(0)?,
         voucher_id: r.get(1)?,
-        name: r.get(2)?,
-        kind: r.get(3)?,
-        size: r.get(4)?,
-        sha256: r.get(5)?,
-        inline: r.get::<_, i64>(6)? != 0,
-        path: r.get(8)?,
-        added_by: r.get(9)?,
-        added_at: r.get(10)?,
+        invoice_id: r.get(2)?,
+        name: r.get(3)?,
+        kind: r.get(4)?,
+        size: r.get(5)?,
+        sha256: r.get(6)?,
+        inline: r.get::<_, i64>(7)? != 0,
+        path: r.get(9)?,
+        added_by: r.get(10)?,
+        added_at: r.get(11)?,
     })
 }
 
-const COLS: &str = "id,voucher_id,name,kind,size,sha256,inline,data,path,added_by,added_at";
+const COLS: &str =
+    "id,voucher_id,invoice_id,name,kind,size,sha256,inline,data,path,added_by,added_at";
 
 pub fn list(db: &Db, voucher_id: i64) -> DbResult<Vec<Attachment>> {
     let mut st = db.conn().prepare(&format!(
@@ -165,8 +175,44 @@ pub fn dir_of(db: &Db) -> PathBuf {
     dir.join(DIR_NAME)
 }
 
-/// 新增附件。返回 id。
+/// 附件归属：要么挂凭证，要么挂发票，不许两者皆空、也不许两者都有。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Voucher(i64),
+    Invoice(i64),
+}
+
+impl Owner {
+    fn voucher_id(self) -> Option<i64> {
+        match self {
+            Owner::Voucher(id) => Some(id),
+            Owner::Invoice(_) => None,
+        }
+    }
+
+    fn invoice_id(self) -> Option<i64> {
+        match self {
+            Owner::Voucher(_) => None,
+            Owner::Invoice(id) => Some(id),
+        }
+    }
+}
+
+/// 新增凭证附件。返回 id。
 pub fn add(db: &Db, voucher_id: i64, name: &str, data: &[u8], who: &str) -> DbResult<i64> {
+    add_owned(db, Owner::Voucher(voucher_id), name, data, who)
+}
+
+/// 新增发票附件。返回 id。
+///
+/// 与 [`add`] 的差别只有归属列：校验（大小/扩展名）、内联与落盘的分流、
+/// sha256 命名完全共用 —— 两套各写一遍迟早走岔（比如发票侧忘了查扩展名，
+/// 就成了一个任意文件上传入口）。
+pub fn add_invoice(db: &Db, invoice_id: i64, name: &str, data: &[u8], who: &str) -> DbResult<i64> {
+    add_owned(db, Owner::Invoice(invoice_id), name, data, who)
+}
+
+fn add_owned(db: &Db, owner: Owner, name: &str, data: &[u8], who: &str) -> DbResult<i64> {
     // 大小校验：防止超大文件导致内存/磁盘耗尽
     if data.len() > MAX_FILE_SIZE {
         return Err(FinError::msg(format!(
@@ -174,6 +220,31 @@ pub fn add(db: &Db, voucher_id: i64, name: &str, data: &[u8], who: &str) -> DbRe
             MAX_FILE_SIZE / 1024 / 1024
         ))
         .into());
+    }
+    // 归属必须真实存在：外键在 PRAGMA foreign_keys=ON 时会挡住悬空 id，
+    // 但报出来的是一句 SQLite 原文（"FOREIGN KEY constraint failed"），
+    // 用户看不懂。这里提前换成能读的话。
+    match owner {
+        Owner::Voucher(id) => {
+            let n: i64 = db.conn().query_row(
+                "SELECT COUNT(*) FROM voucher WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )?;
+            if n == 0 {
+                return Err(FinError::not_found(format!("凭证 #{id} 不存在，无法挂附件")).into());
+            }
+        }
+        Owner::Invoice(id) => {
+            let n: i64 = db.conn().query_row(
+                "SELECT COUNT(*) FROM invoice WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )?;
+            if n == 0 {
+                return Err(FinError::not_found(format!("发票 #{id} 不存在，无法挂附件")).into());
+            }
+        }
     }
     // 扩展名校验：白名单防止执行恶意文件上传
     let kind = Path::new(name)
@@ -190,12 +261,14 @@ pub fn add(db: &Db, voucher_id: i64, name: &str, data: &[u8], who: &str) -> DbRe
     let sha = sha256(data);
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let inline = data.len() <= INLINE_LIMIT;
+    let vid = owner.voucher_id();
+    let iid = owner.invoice_id();
 
     if inline {
         db.conn().execute(
-            "INSERT INTO attachment(voucher_id,name,kind,size,sha256,inline,data,path,added_by,added_at)
-             VALUES(?1,?2,?3,?4,?5,1,?6,NULL,?7,?8)",
-            rusqlite::params![voucher_id, name, kind, data.len() as i64, sha, data, who, now],
+            "INSERT INTO attachment(voucher_id,invoice_id,name,kind,size,sha256,inline,data,path,\
+             added_by,added_at) VALUES(?1,?2,?3,?4,?5,?6,1,?7,NULL,?8,?9)",
+            rusqlite::params![vid, iid, name, kind, data.len() as i64, sha, data, who, now],
         )?;
         return Ok(db.conn().last_insert_rowid());
     }
@@ -209,14 +282,14 @@ pub fn add(db: &Db, voucher_id: i64, name: &str, data: &[u8], who: &str) -> DbRe
     std::fs::write(&full, data)
         .map_err(|e| FinError::io(format!("写入附件失败（{}）：{e}", full.display())))?;
     db.conn().execute(
-        "INSERT INTO attachment(voucher_id,name,kind,size,sha256,inline,data,path,added_by,added_at)
-         VALUES(?1,?2,?3,?4,?5,0,NULL,?6,?7,?8)",
-        rusqlite::params![voucher_id, name, kind, data.len() as i64, sha, rel, who, now],
+        "INSERT INTO attachment(voucher_id,invoice_id,name,kind,size,sha256,inline,data,path,\
+         added_by,added_at) VALUES(?1,?2,?3,?4,?5,?6,0,NULL,?7,?8,?9)",
+        rusqlite::params![vid, iid, name, kind, data.len() as i64, sha, rel, who, now],
     )?;
     Ok(db.conn().last_insert_rowid())
 }
 
-/// 从磁盘文件导入附件
+/// 从磁盘文件导入凭证附件
 pub fn add_file(db: &Db, voucher_id: i64, src: &Path, who: &str) -> DbResult<i64> {
     let name = src
         .file_name()
@@ -225,6 +298,37 @@ pub fn add_file(db: &Db, voucher_id: i64, src: &Path, who: &str) -> DbResult<i64
     let data = std::fs::read(src)
         .map_err(|e| FinError::io(format!("读取文件失败（{}）：{e}", src.display())))?;
     add(db, voucher_id, &name, &data, who)
+}
+
+/// 从磁盘文件导入发票附件
+pub fn add_invoice_file(db: &Db, invoice_id: i64, src: &Path, who: &str) -> DbResult<i64> {
+    let name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "attachment".to_string());
+    let data = std::fs::read(src)
+        .map_err(|e| FinError::io(format!("读取文件失败（{}）：{e}", src.display())))?;
+    add_invoice(db, invoice_id, &name, &data, who)
+}
+
+/// 某张**发票**的附件清单
+pub fn list_invoice(db: &Db, invoice_id: i64) -> DbResult<Vec<Attachment>> {
+    let mut st = db.conn().prepare(&format!(
+        "SELECT {COLS} FROM attachment WHERE invoice_id=?1 ORDER BY id"
+    ))?;
+    let rows = st
+        .query_map(rusqlite::params![invoice_id], map)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// 某张发票的附件数量
+pub fn count_invoice(db: &Db, invoice_id: i64) -> DbResult<i64> {
+    Ok(db.conn().query_row(
+        "SELECT COUNT(*) FROM attachment WHERE invoice_id=?1",
+        rusqlite::params![invoice_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// 删除附件（外存的会一并删文件）

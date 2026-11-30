@@ -124,21 +124,32 @@ pub fn get(db: &Db, id: i64) -> DbResult<Option<Statement>> {
 }
 
 /// 对账单列表（可按 kind='ar'/'ap' 与 party_code 过滤）
-pub fn list(db: &Db, kind: Option<&str>, party_code: Option<&str>) -> DbResult<Vec<Statement>> {
+///
+/// `limit` 为 `None` 表示整本账（对账/账龄要全，少一张就对不平），
+/// 数字只取前 N 张（界面列表）。
+pub fn list(
+    db: &Db,
+    kind: Option<&str>,
+    party_code: Option<&str>,
+    limit: Option<i64>,
+) -> DbResult<Vec<Statement>> {
     let mut out = Vec::new();
+    let tail = crate::clamp_limit(limit)
+        .map(|n| format!(" LIMIT {n}"))
+        .unwrap_or_default();
     let party = party_code.filter(|s| !s.trim().is_empty());
     match kind.filter(|k| !k.trim().is_empty()) {
         Some(k) => {
             if let Some(p) = party {
                 let mut st = db.conn().prepare(&format!(
-                    "SELECT {ST_COLS} FROM ar_statement WHERE kind=?1 AND party_code=?2 ORDER BY period_to DESC, id DESC"
+                    "SELECT {ST_COLS} FROM ar_statement WHERE kind=?1 AND party_code=?2 ORDER BY period_to DESC, id DESC{tail}"
                 ))?;
                 for r in st.query_map(rusqlite::params![k, p], map)? {
                     out.push(r?);
                 }
             } else {
                 let mut st = db.conn().prepare(&format!(
-                    "SELECT {ST_COLS} FROM ar_statement WHERE kind=?1 ORDER BY period_to DESC, id DESC"
+                    "SELECT {ST_COLS} FROM ar_statement WHERE kind=?1 ORDER BY period_to DESC, id DESC{tail}"
                 ))?;
                 for r in st.query_map(rusqlite::params![k], map)? {
                     out.push(r?);
@@ -148,14 +159,14 @@ pub fn list(db: &Db, kind: Option<&str>, party_code: Option<&str>) -> DbResult<V
         None => {
             if let Some(p) = party {
                 let mut st = db.conn().prepare(&format!(
-                    "SELECT {ST_COLS} FROM ar_statement WHERE party_code=?1 ORDER BY period_to DESC, id DESC"
+                    "SELECT {ST_COLS} FROM ar_statement WHERE party_code=?1 ORDER BY period_to DESC, id DESC{tail}"
                 ))?;
                 for r in st.query_map(rusqlite::params![p], map)? {
                     out.push(r?);
                 }
             } else {
                 let mut st = db.conn().prepare(&format!(
-                    "SELECT {ST_COLS} FROM ar_statement ORDER BY period_to DESC, id DESC"
+                    "SELECT {ST_COLS} FROM ar_statement ORDER BY period_to DESC, id DESC{tail}"
                 ))?;
                 for r in st.query_map([], map)? {
                     out.push(r?);
@@ -537,6 +548,35 @@ mod tests {
         assert_eq!(s.end_balance, m_("1500"));
         let rows: Vec<Money> = s.lines.iter().map(|l| l.balance).collect();
         assert_eq!(rows, vec![m_("1000"), m_("1500")]);
+    }
+
+    /// 列表上限：Some(n) 只取按 period_to 倒序的**最前** n 张，None 取整本账。
+    ///
+    /// 光断言"行数没超"是不够的：把 cap 写成永远 None 也能通过。
+    /// 所以同时验 cap 真的生效、且取的是最前面几张（界面看到的必须是最近期）。
+    #[test]
+    fn list_honours_the_limit_argument() {
+        let db = mem();
+        let p1 = Period::new(2026, 1).unwrap();
+        let p2 = Period::new(2026, 2).unwrap();
+        let p3 = Period::new(2026, 3).unwrap();
+        ar(&db, p1, 10, 1, "100", true);
+        ar(&db, p2, 10, 2, "200", true);
+        ar(&db, p3, 10, 3, "300", true);
+        create(&db, "ar", "112201", "C01", "客户甲", p1, p1, "", "u").unwrap();
+        create(&db, "ar", "112201", "C01", "客户甲", p1, p2, "", "u").unwrap();
+        let last = create(&db, "ar", "112201", "C01", "客户甲", p1, p3, "", "u").unwrap();
+
+        let all = list(&db, Some("ar"), None, None).unwrap();
+        assert_eq!(all.len(), 3, "None 必须取整本账");
+        let two = list(&db, Some("ar"), None, Some(2)).unwrap();
+        assert_eq!(two.len(), 2, "Some(2) 必须只取 2 张");
+        assert_eq!(two[0].no, last.no, "取到的必须是最新那期的对账单");
+        assert_eq!(
+            list(&db, Some("ar"), Some("C01"), Some(1)).unwrap().len(),
+            1,
+            "带往来单位过滤时上限同样生效"
+        );
     }
 
     /// 对账单的期初/本期/期末与逐行滚动余额必须自洽

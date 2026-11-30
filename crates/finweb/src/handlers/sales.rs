@@ -423,6 +423,54 @@ pub(super) async fn get_so_reconcile(
     Ok(Json(serde_json::json!({ "rows": rows })))
 }
 
+/// 报价工作台（P2-8）：一屏给出「最近报价 / 历史成交 / 当前成本」三联。
+///
+/// 接电话问价时用，所以是 GET 且**不落库**。成本数字按 `Perm::CostOps` 掩码
+/// （与报价行毛利同一口子），但「这货没成本数据」那条提示留着 —— 它不泄露
+/// 金额，却是业务员报价前必须知道的事。
+pub(super) async fn quote_workbench(
+    State(state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    let db = &user.db;
+    let period = q
+        .get("period")
+        .and_then(|s| parse_period(s))
+        .unwrap_or_else(|| current_period(&state, &user));
+    let customer = q.get("customer").map(|s| s.as_str()).unwrap_or("");
+    let item = q.get("item").map(|s| s.as_str()).unwrap_or("");
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(20);
+    let mut wb = findb::sales::quote_workbench(db, period, customer, item, limit)?;
+    if !user.user.can(Perm::PriceView) {
+        // 没价格权限：单价/税额/合计全抹掉，但**保留**单据号与日期
+        // （业务员得能说「上回给您报的是 BJ202601-003 那张单」）。
+        for r in &mut wb.recent {
+            r.unit_price = Money::ZERO;
+            r.tax_rate = Money::ZERO;
+            r.total_incl = Money::ZERO;
+        }
+        for d in &mut wb.deals {
+            d.last_price = Money::ZERO;
+            d.min_price = Money::ZERO;
+            d.max_price = Money::ZERO;
+        }
+    }
+    mask_margins(&mut wb.costs, user.user.can(Perm::CostOps));
+    Ok(Json(serde_json::json!({
+        "customer_code": wb.customer_code,
+        "customer_name": wb.customer_name,
+        "recent": wb.recent,
+        "deals": wb.deals,
+        "costs": wb.costs,
+        "warns": wb.warns,
+    })))
+}
+
 pub(super) async fn list_quotation(
     State(state): State<Arc<WebState>>,
     user: CurrentUser,
@@ -1193,6 +1241,10 @@ pub(super) async fn print_quotation_form(
         f.col_memo = quotes
             .iter()
             .any(|o| o.rows.iter().any(|r| !r.memo.trim().is_empty()));
+        // 报价单是对外承诺：账套里填了固定条款（付款方式/交期/质保）就默认印上。
+        // 别再让人每张手打一遍 —— 手打的结果一定是「这张有、那张漏」。
+        // 账套没填条款时 `terms` 开关照样能开着，渲染侧什么都不印（不留空框）。
+        f.terms = q.get("terms").map(|s| s.as_str() == "1").unwrap_or(true);
     }
     // 字段级价格权限：无「价格查看」者，套打强制裁掉价格类列
     if !user.user.can(Perm::PriceView) {
@@ -1712,6 +1764,74 @@ pub(super) async fn delete_invoice(
     findb::invoices::delete(db, id)?;
     db.log(user.username(), "发票", "删除", &format!("#{id}"))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// 某张发票的附件清单
+pub(super) async fn list_invoice_attachments(
+    State(_state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::FinReport)?;
+    let db = &user.db;
+    // 发票在不在先确认：不存在的发票返回空清单，界面上看起来像「还没传」，
+    // 用户会一直传，其实是单号错了。
+    findb::invoices::get(db, id)?.ok_or_else(|| AppError::not_found("发票不存在"))?;
+    let list: Vec<serde_json::Value> = findb::attach::list_invoice(db, id)?
+        .iter()
+        .map(attachment_json)
+        .collect();
+    Ok(Json(json!(list)))
+}
+
+/// 给发票上传原件（电子发票 PDF / 扫描件 / 抵扣联照片）
+pub(super) async fn upload_invoice_attachment(
+    State(_state): State<Arc<WebState>>,
+    Path(id): Path<i64>,
+    user: CurrentUser,
+    mut multipart: axum::extract::Multipart,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::VoucherEdit)?;
+    // `&findb::Db` 不能跨 await 持有（!Sync），先在块内把发票号取出来
+    let number = {
+        let db = &user.db;
+        findb::invoices::get(db, id)?
+            .ok_or_else(|| AppError::not_found("发票不存在"))?
+            .number
+    };
+    let mut name = String::new();
+    let mut data: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(format!("上传解析失败：{e}")))?
+    {
+        if field.name() == Some("file") {
+            name = field.file_name().unwrap_or("attachment").to_string();
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取上传内容失败：{e}")))?;
+            data = Some(bytes.to_vec());
+            break;
+        }
+    }
+    let data = data.ok_or_else(|| AppError::bad_request("缺少文件字段 file"))?;
+    if data.is_empty() {
+        return Err(AppError::bad_request("上传文件为空"));
+    }
+    if data.len() > findb::attach::MAX_FILE_SIZE {
+        return Err(AppError::bad_request("文件超过 10MB 上限"));
+    }
+    let db = &user.db;
+    let aid = findb::attach::add_invoice(db, id, &name, &data, user.username())?;
+    db.log(
+        user.username(),
+        "发票",
+        "上传附件",
+        &format!("发票 {number} 附件#{aid} {name}"),
+    )?;
+    Ok(Json(json!({ "id": aid })))
 }
 
 pub(super) async fn get_tax_options(

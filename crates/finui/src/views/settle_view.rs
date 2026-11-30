@@ -301,7 +301,7 @@ impl SettleView {
         if self.tab == SettleTab::Statement {
             let kind = self.st_kind.clone();
             self.statements =
-                findb::statement::list(ctx.db(), Some(&kind), None).unwrap_or_default();
+                findb::statement::list(ctx.db(), Some(&kind), None, None).unwrap_or_default();
         }
     }
 

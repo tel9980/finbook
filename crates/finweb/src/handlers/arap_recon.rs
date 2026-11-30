@@ -111,7 +111,9 @@ pub(super) async fn list_recon_batches(
     } else {
         Some(q.status.trim())
     };
-    let batches = findb::arap_recon::list(db, kind, status)?;
+    // 每个批次的 claim/diff 合计是在 list 内部按全表汇出来的，
+    // 截断批次会让"对账差异合计"少算，所以这里取整本账。
+    let batches = findb::arap_recon::list(db, kind, status, None)?;
     Ok(Json(json!({
         "batches": batches.iter().map(batch_json).collect::<Vec<_>>(),
     })))

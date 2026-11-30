@@ -111,6 +111,14 @@ pub struct PrintOptions {
     pub ledger_paper: String,
     /// 单据套打纸型（空 = 跟随单据模板自带的纸型）
     pub doc_paper: String,
+    /// 单据固定条款（付款方式、交期、运费、质保等），打印在单据底部。
+    ///
+    /// 存账套参数而不是每张单的备注：同一家厂的报价条款十张有九张一样，让人
+    /// 每张手打一遍，最后的结果一定是「这张漏了、那张改错一个字」。备注留给
+    /// 这一次的特殊约定，条款留给不变的那几条。
+    ///
+    /// 多行文本，一行一条；空 = 不打印条款区（不是打印一个空框）。
+    pub doc_terms: String,
 }
 
 impl Default for PrintOptions {
@@ -129,6 +137,7 @@ impl Default for PrintOptions {
             voucher_paper: "A4".to_string(),
             ledger_paper: "A4".to_string(),
             doc_paper: String::new(),
+            doc_terms: String::new(),
         }
     }
 }
@@ -386,6 +395,8 @@ pub struct PrintPatch {
     pub show_signatures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_terms: Option<String>,
 }
 
 impl PrintOptions {
@@ -424,6 +435,9 @@ impl PrintOptions {
         }
         if let Some(v) = &p.sign_line {
             self.sign_line = v.clone();
+        }
+        if let Some(v) = &p.doc_terms {
+            self.doc_terms = v.clone();
         }
     }
 }
@@ -476,6 +490,30 @@ mod tests {
         let mut after = before.clone();
         after.apply_patch(&PrintPatch::default());
         assert_eq!(before, after);
+    }
+
+    /// 条款能被 patch 改，也能被 patch 清空（清空是合法操作，不能当成「没传」）。
+    #[test]
+    fn doc_terms_patch_can_also_clear() {
+        let mut p = PrintOptions::default();
+        p.apply_patch(&PrintPatch {
+            doc_terms: Some("1. 预付 30%".into()),
+            ..PrintPatch::default()
+        });
+        assert_eq!(p.doc_terms, "1. 预付 30%");
+        p.apply_patch(&PrintPatch {
+            doc_terms: Some(String::new()),
+            ..PrintPatch::default()
+        });
+        assert_eq!(p.doc_terms, "", "传空串 = 清空条款");
+    }
+
+    /// 条款不进 `problems()`：填什么都不算配置错误。
+    #[test]
+    fn doc_terms_never_reported_as_problem() {
+        let mut p = PrintOptions::default();
+        p.doc_terms = "随便写点什么都行\n第二行".into();
+        assert!(p.problems().is_empty(), "{:?}", p.problems());
     }
 
     #[test]

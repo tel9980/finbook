@@ -16,8 +16,8 @@ use fincore::engine::costing::CostMethod;
 use fincore::voucher::{AuxRef, Entry, Voucher};
 use fincore::{BookOptions, Money, Period, VoucherSource};
 use findb::{
-    assets, attach, automation, bank, business, mgmt, security, settle, summaries, template,
-    vouchers, Db,
+    assets, attach, automation, bank, business, invoices::Invoice, mgmt, security, settle,
+    summaries, template, vouchers, Db,
 };
 
 fn m(s: &str) -> Money {
@@ -622,6 +622,137 @@ fn t95_mgmt_template_summary_attach_loop() {
     assert_eq!(attach::read(&db, aid).unwrap().len(), 128);
     attach::delete(&db, aid).unwrap();
     assert_eq!(attach::count(&db, vid).unwrap(), 0);
+}
+
+/// v64：附件也能挂发票（此前 voucher_id NOT NULL，发票传个原件直接外键报错）。
+///
+/// 这条用例同时守住三件事：①两条 owner 列互斥，各存各的；②`list` / `count`
+/// 只看凭证列，不会把发票附件漏进凭证的附件数里；③发票一删，附件行跟着走。
+#[test]
+fn t96b_attachment_can_belong_to_invoice() {
+    let db = db();
+    let inv = Invoice {
+        id: 0,
+        kind: "in".into(),
+        code: "044001900111".into(),
+        number: "12345678".into(),
+        date: "2026-01-20".into(),
+        buyer: "甲公司".into(),
+        seller: "乙公司".into(),
+        amount_tax: m("113"),
+        amount: m("100"),
+        tax: m("13"),
+        tax_rate: "0.13".into(),
+        status: "pending".into(),
+        memo: String::new(),
+        attach_id: 0,
+        created_by: "测试员".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        parse: Default::default(),
+    };
+    let iid = findb::invoices::insert(&db, &inv, "测试员").unwrap();
+    let aid = attach::add_invoice(&db, iid, "evat.pdf", b"%PDF-1.4 fake", "测试员").unwrap();
+    assert_eq!(attach::count_invoice(&db, iid).unwrap(), 1);
+    assert_eq!(
+        attach::count(&db, iid).unwrap(),
+        0,
+        "发票附件不能被算成凭证附件"
+    );
+    let list = attach::list_invoice(&db, iid).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].invoice_id, Some(iid));
+    assert_eq!(list[0].voucher_id, None, "挂发票时凭证列必须为空");
+    assert_eq!(attach::read(&db, aid).unwrap(), b"%PDF-1.4 fake");
+    // 发票删除 → 附件行随外键 CASCADE
+    findb::invoices::delete(&db, iid).unwrap();
+    assert!(
+        attach::get(&db, aid).unwrap().is_none(),
+        "发票删了附件行要一起走"
+    );
+}
+
+/// 发票删了，外存的附件文件也要跟着删 —— 否则 `.attachments/` 里越攒越多
+/// 孤儿文件，备份包里全是没人认领的扫描件。
+///
+/// 必须用落盘账套（`Db::create`）才能测：内存账套没有 `.attachments/` 目录，
+/// 附件全是内联的，这条路径根本走不到（变异 374 一开始就是被这么放过的）。
+#[test]
+fn t96d_invoice_delete_removes_stored_attachment_file() {
+    let p = std::env::temp_dir().join("finbook_attach_inv.fbk");
+    let _ = std::fs::remove_file(&p);
+    let dir = p.parent().unwrap().join(findb::attach::DIR_NAME);
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = BookOptions {
+        start_period: Period::new(2026, 1).unwrap(),
+        enable_audit: false,
+        require_cashier: false,
+        ..BookOptions::default()
+    };
+    let db = Db::create(&p, &opts).unwrap();
+
+    let inv = Invoice {
+        id: 0,
+        kind: "in".into(),
+        code: "044001900111".into(),
+        number: "55123456".into(),
+        date: "2026-01-20".into(),
+        buyer: "甲公司".into(),
+        seller: "乙公司".into(),
+        amount_tax: m("113"),
+        amount: m("100"),
+        tax: m("13"),
+        tax_rate: "0.13".into(),
+        status: "pending".into(),
+        memo: String::new(),
+        attach_id: 0,
+        created_by: "测试员".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        parse: Default::default(),
+    };
+    let iid = findb::invoices::insert(&db, &inv, "测试员").unwrap();
+    // 超过 INLINE_LIMIT 才会落盘
+    let big = vec![7u8; findb::attach::INLINE_LIMIT + 16];
+    findb::attach::add_invoice(&db, iid, "big_evat.pdf", &big, "测试员").unwrap();
+    let rel: String = db
+        .conn()
+        .query_row(
+            "SELECT path FROM attachment WHERE invoice_id=?1",
+            [iid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let full = dir.join(&rel);
+    assert!(
+        full.is_file(),
+        "前置条件：大附件应当落到磁盘：{}",
+        full.display()
+    );
+
+    findb::invoices::delete(&db, iid).unwrap();
+    assert!(
+        !full.exists(),
+        "发票删了，外存文件必须一起删（否则留孤儿）：{}",
+        full.display()
+    );
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 挂不存在的发票/凭证要给人话，而不是直接把 SQLite 的外键原文抛出去。
+#[test]
+fn t96c_attachment_rejects_dangling_owner() {
+    let db = db();
+    let e = attach::add_invoice(&db, 99999, "a.pdf", b"x", "测试员").unwrap_err();
+    let s = e.to_string();
+    assert!(
+        s.contains("发票 #99999 不存在"),
+        "要指出是哪张发票不存在：{s}"
+    );
+    let e = attach::add(&db, 99999, "a.pdf", b"x", "测试员").unwrap_err();
+    let s = e.to_string();
+    assert!(s.contains("凭证 #99999 不存在"), "{s}");
 }
 
 // ---------------------------------------------------------------------------

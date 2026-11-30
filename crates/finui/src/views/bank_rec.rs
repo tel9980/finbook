@@ -139,7 +139,7 @@ impl BankRecView {
             self.linked.clear();
             return;
         }
-        let r = findb::bank::list(ctx.db(), p, &self.account);
+        let r = findb::bank::list(ctx.db(), p, &self.account, None);
         self.stmts = ctx.handle(r).unwrap_or_default();
         let r = findb::bank::book_side(ctx.db(), p, &self.account);
         self.books = ctx.handle(r).unwrap_or_default();

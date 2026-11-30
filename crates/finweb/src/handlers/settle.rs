@@ -1141,7 +1141,7 @@ pub(super) async fn list_statements(
     user.require(Perm::Report)?;
     let db = &user.db;
     let kind = q.get("kind").map(|s| s.as_str()).filter(|s| !s.is_empty());
-    let rows = findb::statement::list(db, kind, None)?;
+    let rows = findb::statement::list(db, kind, None, Some(findb::LIST_MAX))?;
     Ok(Json(json!({
         "rows": rows.iter().map(statement_json).collect::<Vec<_>>(),
     })))

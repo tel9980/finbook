@@ -125,6 +125,54 @@ async fn api_auth_gate(
     Ok(next.run(req).await)
 }
 
+/// 全局限流门禁：按会话（未登录回退来源 IP）做令牌桶限速。
+///
+/// 为什么需要它：单机 SQLite 的顺序写是硬上限，一次「导出 + 报表 + 附件上传」
+/// 的脚本循环就能把所有人的请求压成一条长队，而前端只有一个进度条 ——
+/// 用户看到的现象是「系统卡死」，不是「有人在刷接口」。限流把这种失控
+/// 变成明确的一次 429：来得越猛，恢复时间越清楚（带 `Retry-After`）。
+///
+/// 几个刻意的取舍：
+/// - **只限 /api/\***：首页要下二十几个 JS/CSS，算进配额等于每次刷新先花掉
+///   大半预算，用户会毫无征兆地被自己拦住。
+/// - **健康探针豁免**：监控/负载均衡每几秒一次，被限流会让编排误判成宕机。
+/// - **按会话而非按 IP**：办公室共用出口，按 IP 会让同事互相拖累，而真正的
+///   滥用者换个 IP 就绕过去了。会话才是「一个人」的真实粒度。
+/// - 限流在鉴权**之前**：否则未登录的洪水会先被 401 挡回去，桶永远不消耗，
+///   变成「只要不登录就能无限刷」。
+async fn rate_guard(
+    State(state): State<Arc<WebState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    // 静态资源与健康探针不计入配额（理由见函数注释）
+    if !crate::state::throttled_path(&path) {
+        return next.run(req).await;
+    }
+    // 有会话按会话算；没有就按来源 IP 算。取不到 IP（反代没配 header）
+    // 时退成一个共享桶 —— 它只会在真正的极端情况下才被耗尽，而且下限流
+    // 总比完全不限好：漏配 header 的部署本来就不该拿到「无限额度」。
+    let key = match axum_extra::extract::cookie::CookieJar::from_headers(req.headers())
+        .get("finbook_sid")
+        .map(|c| c.value().to_string())
+    {
+        Some(t) => t,
+        None => format!(
+            "ip:{}",
+            client_ip(req.headers()).unwrap_or_else(|| "?".into())
+        ),
+    };
+    if let Err(secs) = state.rate_limiter.take(&key) {
+        return AppError::rate_limited(
+            format!("请求太频繁，请 {secs} 秒后再试（同一时间只允许有限并发操作）"),
+            secs,
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
 /// 统一 fallback：/api/* 未匹配 → 已登录回 404、未登录回 401（M-9）；
 /// 其余路径走静态资源（SPA 资产；"/" 已由 serve_index 路由处理）。
 /// 静态服务从 main::build_app 移入此处，正是为了让 /api/* 不再落到
@@ -349,6 +397,12 @@ pub fn router(state: Arc<WebState>) -> Router {
             put(update_invoice).delete(delete_invoice),
         )
         .route("/api/invoices/:id/status", post(invoice_set_status))
+        // 发票原件：电子发票 PDF / 扫描件。v64 起附件可以挂发票，
+        // 此前 attachment.voucher_id 是 NOT NULL，发票根本挂不上。
+        .route(
+            "/api/invoices/:id/attachments",
+            get(list_invoice_attachments).post(upload_invoice_attachment),
+        )
         // 数据导入（其他软件 / CSV）
         .route("/api/import/analyze", post(import_analyze))
         .route("/api/import/template", get(import_template))
@@ -625,6 +679,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/sales/quote/:id/margin", get(get_quo_margin))
         .route("/api/sales/quote/margin", post(preview_quo_margin))
         .route("/api/sales/quote/price", get(preview_quotation_price))
+        .route("/api/sales/quote/workbench", get(quote_workbench))
         .route("/api/sales/quote/print-form", get(print_quotation_form))
         .route("/api/sales/quote/reconcile", get(get_quo_reconcile))
         .route(
@@ -953,6 +1008,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/doc-links", get(get_doc_links))
         // SPA 首页：动态注入资源版本号，避免浏览器长期缓存旧版 JS/CSS
         .route("/", get(serve_index))
+        .route("/app-bundle.js", get(serve_bundle))
         .layer(axum::middleware::from_fn(csrf_guard))
         // 附件上传最大 10MB（引擎限制），请求体留一点余量
         .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024))
@@ -960,6 +1016,11 @@ pub fn router(state: Arc<WebState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api_auth_gate,
+        ))
+        // 全局限流：在鉴权之前（未登录的洪水也要消耗令牌，否则「不登录就能无限刷」）
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rate_guard,
         ))
         // M-9 统一 fallback：/api/* 未匹配 → 已登录 404 / 未登录 401；其余走静态资源
         .fallback(spa_fallback)
@@ -1075,10 +1136,61 @@ async fn serve_index(State(state): State<Arc<WebState>>) -> Response {
     // 首页**绝不能被缓存**：它带 `{{V}}` 占位符替换，缓存住就等于把「升级前的
     // 资源版本号」钉在用户浏览器里，升级后拿旧脚本打新接口。措辞用 `no-cache`
     // 而不是 `no-store`：允许存，但每次必须回源验证（304 很便宜）。
-    let mut r = Html(html.replace("{{V}}", &state.assets_ver)).into_response();
+    // 先折叠再替换占位符：折叠时新插入的那一行本身就带 `{{V}}`，顺序反了
+    // 就会把一个没人替换的占位符原样发给浏览器（`?v={{V}}` → 404）。
+    //
+    // 折叠成 1 个 `app-bundle.js`：源文件与门禁工具都还按 index.html 的
+    // 18 条清单走（单一来源不动），只有浏览器少 17 个往返。源文件缺任何一个
+    // 就不折叠、原样返回 18 个标签 —— 首页打不开比首屏慢一点严重得多。
+    let scripts = crate::bundle::scripts_in_order(&html);
+    let html = if crate::bundle::bundle_ready(&state.static_dir, &scripts) {
+        crate::bundle::collapse_scripts(&html, &scripts).unwrap_or(html)
+    } else {
+        html
+    };
+    let html = html.replace("{{V}}", &state.assets_ver);
+    let mut r = Html(html).into_response();
     r.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-cache"),
+    );
+    r
+}
+
+/// `GET /app-bundle.js?v=<版本号>`：按首页里的脚本顺序把 `app*.js` 拼成一份。
+///
+/// 与 `spa_fallback` 里带 `?v=` 的静态资源同一套缓存策略（一年 immutable）：
+/// 地址里带的是静态文件 mtime 推出的版本号，内容一变 URL 就变。
+async fn serve_bundle(State(state): State<Arc<WebState>>) -> Response {
+    let index = state.static_dir.join("index.html");
+    let html = match std::fs::read_to_string(&index) {
+        Ok(h) => h.replace("{{V}}", &state.assets_ver),
+        Err(e) => {
+            error!(path = %index.display(), error = %e, "读取 index.html 失败（拼接前端脚本）");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "服务器内部错误，请稍后重试" })),
+            )
+                .into_response();
+        }
+    };
+    let scripts = crate::bundle::scripts_in_order(&html);
+    let Some(js) = crate::bundle::read_bundle(&state.static_dir, &scripts) else {
+        // 读不全就明确报错，**不要**退回一份半截脚本：浏览器会跑一半逻辑，
+        // 症状是「页面能打开、点哪儿都没反应」，比 404 难查得多。首页那边
+        // 遇到同一种情况会原样保留 18 个标签，所以用户其实不会走到这里 ——
+        // 只有直接访问 bundle 地址时才会看到。
+        error!("前端脚本拼接失败：index.html 引用的文件读不全");
+        return AppError::not_found("前端脚本不可用，请刷新页面重新加载").into_response();
+    };
+    let mut r = Response::new(axum::body::Body::from(js));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     r
 }
@@ -1751,6 +1863,7 @@ fn attachment_json(a: &findb::attach::Attachment) -> serde_json::Value {
     json!({
         "id": a.id,
         "voucher_id": a.voucher_id,
+        "invoice_id": a.invoice_id,
         "name": a.name,
         "kind": a.kind,
         "size": a.size,

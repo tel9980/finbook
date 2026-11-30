@@ -787,7 +787,8 @@ pub(super) async fn get_bank(
         .and_then(|s| parse_period(s))
         .unwrap_or_else(|| current_period(&state, &user));
     let db = &user.db;
-    let statements = findb::bank::list(db, period, account.trim())?;
+    // 银行对账要逐行勾对：漏一行就会出现"明明勾完了还有差额"，所以取整期。
+    let statements = findb::bank::list(db, period, account.trim(), None)?;
     let book = findb::bank::book_side(db, period, account.trim())?;
     let recon = findb::bank::reconcile(db, period, account.trim())?;
     Ok(Json(json!({

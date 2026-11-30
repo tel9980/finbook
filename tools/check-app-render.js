@@ -86,6 +86,70 @@ const HIST_STUBS = {
 };
 
 const CASES = [
+  // 报价工作台一屏（v1.8.135 P2-8）：三个面各一条、以及「空数据」分支。
+  // 这条用例守的是「模板里引用了不存在的全局函数」——写的时候真把 `fmt`
+  // 写成了 `fmtNum`（那个名字只在 app-analysis.js 里局部存在），
+  // 语法检查与其它用例全绿，浏览器里却会白屏。
+  {
+    fn: "renderWorkbench",
+    args: [
+      {
+        customer_code: "C01",
+        customer_name: "客户甲",
+        recent: [
+          {
+            id: 1,
+            no: "BJ202601-001",
+            date: "2026-01-05",
+            status: "approved",
+            status_label: "已审批",
+            customer_code: "C01",
+            customer_name: "客户甲",
+            item_code: "140501",
+            item_name: "成品",
+            spec: "1250*250*3",
+            qty: "300",
+            unit_price: "0.2808",
+            tax_rate: "0.13",
+            total_incl: "95.20",
+            valid_until: "2026-01-20",
+            expired: true,
+            line_count: 2,
+          },
+        ],
+        deals: [
+          {
+            item_code: "140501",
+            item_name: "成品",
+            times: 2,
+            last_date: "2026-01-20",
+            last_price: "0.31",
+            min_price: "0.26",
+            max_price: "0.31",
+          },
+        ],
+        costs: [
+          { item_code: "140501", item_name: "成品", cost: "0.20", cost_source: "stock" },
+          { item_code: "140502", item_name: "新货", cost: "0", cost_source: "none" },
+        ],
+        warns: ["报价单 BJ202601-001 已过有效期（2026-01-20），这价不能再直接报"],
+      },
+    ],
+    stubs: {
+      esc: (s) => String(s == null ? "" : s),
+      fmt: (v) => Number(v == null ? 0 : v).toFixed(2),
+      fmtMoney: (v) => Number(v == null ? 0 : v).toFixed(2),
+    },
+  },
+  {
+    fn: "renderWorkbench",
+    args: [{ customer_code: "", customer_name: "", recent: [], deals: [], costs: [], warns: [] }],
+    stubs: {
+      esc: (s) => String(s == null ? "" : s),
+      fmt: (v) => Number(v == null ? 0 : v).toFixed(2),
+      fmtMoney: (v) => Number(v == null ? 0 : v).toFixed(2),
+    },
+  },
   {
     fn: "renderAux",
     args: [

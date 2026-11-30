@@ -270,6 +270,40 @@ async function viewPoDoc(main) {
   load();
 }
 
+/// 报价工作台一屏（P2-8）：最近报价 / 历史成交 / 当前成本
+///
+/// 三块并排而不是上下堆：接电话时眼睛要能一屏扫完，滚一下就丢一次对话。
+function renderWorkbench(wb) {
+  const money = (v) => (v === null || v === undefined || v === "" ? "—" : esc(fmtMoney(v)));
+  const recent = (wb.recent || []).length
+    ? `<table class="grid"><thead><tr><th>日期</th><th>单号</th><th>状态</th><th>物料</th><th class="num">数量</th><th class="num">单价(不含税)</th><th class="num">价税合计</th><th>有效期</th></tr></thead><tbody>${
+      wb.recent.map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.no)}</td><td>${esc(r.status_label || r.status)}${r.expired ? `<span class="tag warn" style="margin-left:4px">已过期</span>` : ""}</td><td>${esc(r.item_name || r.item_code)}${r.line_count > 1 ? `<span class="muted"> 等 ${r.line_count} 项</span>` : ""}${r.spec ? `<div class="muted" style="font-size:12px">${esc(r.spec)}</div>` : ""}</td><td class="num">${esc(fmt(r.qty))}</td><td class="num"><b>${money(r.unit_price)}</b></td><td class="num">${money(r.total_incl)}</td><td>${r.valid_until ? esc(r.valid_until) : `<span class="muted">长期</span>`}</td></tr>`).join("")
+    }</tbody></table>`
+    : `<div class="muted">这个客户（物料）还没有报价记录</div>`;
+  const deals = (wb.deals || []).length
+    ? `<table class="grid"><thead><tr><th>物料</th><th class="num">成交次数</th><th class="num">上次成交</th><th class="num">历史最低</th><th class="num">历史最高</th><th>最近成交日</th></tr></thead><tbody>${
+      wb.deals.map((d) => `<tr><td>${esc(d.item_name || d.item_code)}</td><td class="num">${esc(String(d.times))}</td><td class="num"><b>${money(d.last_price)}</b></td><td class="num">${money(d.min_price)}</td><td class="num">${money(d.max_price)}</td><td>${esc(d.last_date)}</td></tr>`).join("")
+    }</tbody></table>`
+    : `<div class="muted">这个客户还没有已确认的成交记录</div>`;
+  const costs = (wb.costs || []).length
+    ? `<table class="grid"><thead><tr><th>物料</th><th class="num">当前成本</th><th>成本来源</th></tr></thead><tbody>${
+      wb.costs.map((c) => `<tr><td>${esc(c.item_name || c.item_code)}</td><td class="num"><b>${money(c.cost)}</b></td><td>${c.cost_source === "stock" ? "本期结存" : c.cost_source === "ref" ? "存货参考成本" : `<span class="tag warn">无成本数据</span>`}</td></tr>`).join("")
+    }</tbody></table>`
+    : `<div class="muted">没有可算成本的物料</div>`;
+  const warns = (wb.warns || []).length
+    ? `<div class="muted" style="margin-top:6px;color:var(--warn)">${wb.warns.map((w) => `<div>· ${esc(w)}</div>`).join("")}</div>`
+    : "";
+  const head = wb.customer_code
+    ? `<div class="muted" style="margin-bottom:6px">客户 <b>${esc(wb.customer_name || wb.customer_code)}</b>（${esc(wb.customer_code)}）</div>`
+    : `<div class="muted" style="margin-bottom:6px">全账套最近报价（未筛客户）</div>`;
+  return `${head}
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;align-items:start">
+      <div><h4 style="margin:0 0 6px">最近报价</h4>${recent}</div>
+      <div><h4 style="margin:0 0 6px">历史成交</h4>${deals}</div>
+      <div><h4 style="margin:0 0 6px">当前成本</h4>${costs}</div>
+    </div>${warns}`;
+}
+
 async function viewSoDoc(main) {
   const period = encodeURIComponent(state.current || "");
   const QUO_STATUS = { draft: "草稿", approved: "已审批", converted: "已转订单", cancelled: "已作废" };
@@ -304,6 +338,19 @@ async function viewSoDoc(main) {
     <div id="sd-credit-result" class="muted" style="margin-top:6px"></div>
     <div class="panel" style="margin-top:12px"><div style="display:flex;align-items:center;gap:8px"><h4 style="margin:0">发货通知（待发）</h4><span class="grow"></span><button class="btn ghost sm" id="sn-reload">刷新</button></div><div id="sn-list" class="muted" style="margin-top:8px">加载中…</div></div>
     <div class="panel" style="margin-top:12px"><div style="display:flex;align-items:center;gap:8px"><h4 style="margin:0">销售订单</h4><span class="grow"></span>${sizeSel("so-size")}<button class="btn ghost sm" id="so-print">打印所选</button><button class="btn ghost sm" id="so-deli">送货单(跟车)</button><button class="btn ghost sm" id="so-printcfg">打印设置</button><button class="btn primary sm" id="so-new">新建销售订单</button></div><div id="so-list" class="muted" style="margin-top:8px">加载中…</div></div>
+    <div class="panel" style="margin-top:12px">
+      <div style="display:flex;align-items:center;gap:8px">
+        <h4 style="margin:0">报价工作台</h4>
+        <span class="muted" style="font-size:12px">接电话问价就用这块：这客户上次报多少、这货卖过他多少、现在成本多少</span>
+        <span class="grow"></span>
+      </div>
+      <div class="toolbar" style="margin-top:8px">
+        <label>客户编码 <input id="qwb-cust" style="width:110px" placeholder="留空看全部" /></label>
+        <label>物料 <input id="qwb-item" style="width:110px" placeholder="留空看全部" /></label>
+        <button class="btn" id="qwb-go">查一屏</button>
+      </div>
+      <div id="qwb-out" class="muted" style="margin-top:8px">填客户编码（或物料）后点「查一屏」</div>
+    </div>
     <div class="panel" style="margin-top:12px"><div style="display:flex;align-items:center;gap:8px"><h4 style="margin:0">报价单</h4><span class="grow"></span><button class="btn ghost sm" id="quo-print" title="勾选若干报价单一次打一摞；没勾就打印当前列表全部">打印所选</button>${can("report") ? `<button class="btn ghost sm" id="sd-recon">报价对账</button><button class="btn ghost sm" id="sd-recon-export" title="把对账表导成 Excel 给老板/客户留档">导出</button>` : ""}</div><div id="sd-list">加载中…</div><div id="sd-recon-out" class="muted" style="margin-top:8px"></div></div>
     ${can("report") ? `<div class="panel" style="margin-top:12px"><div style="display:flex;align-items:center;gap:8px"><h4 style="margin:0">谁还欠我钱</h4><span class="grow"></span><button class="btn ghost sm" id="sd-recv" title="刷新未结清订单">刷新</button></div><div id="sd-recv-out" class="muted" style="margin-top:8px">加载中…</div></div>` : ""}
     <div class="panel" style="margin-top:12px"><h4>销售订单执行跟踪</h4><div id="sd-track">加载中…</div></div>`;
@@ -341,6 +388,22 @@ async function viewSoDoc(main) {
       $("#so-printcfg").onclick = () => openPrintConfig("order", PRINT_ORDER_FIELDS);
       bindSize($("#so-size"), "order", PRINT_ORDER_FIELDS);
     } catch (e) { $("#so-list").innerHTML = `<div class="muted" style="color:var(--err)">${esc(e.message)}</div>`; }
+    const runWb = async () => {
+      const cust = ($("#qwb-cust") || {}).value || "";
+      const item = ($("#qwb-item") || {}).value || "";
+      try {
+        const wb = await api(`/sales/quote/workbench?period=${period}&customer=${encodeURIComponent(cust.trim())}&item=${encodeURIComponent(item.trim())}`);
+        $("#qwb-out").innerHTML = renderWorkbench(wb);
+      } catch (e) {
+        $("#qwb-out").innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+      }
+    };
+    if ($("#qwb-go")) $("#qwb-go").onclick = runWb;
+    // 输入框里敲回车也查（接电话时单手打字，腾不出手点按钮）
+    ["#qwb-cust", "#qwb-item"].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") runWb(); });
+    });
     try {
       const r = await api(`/sales/quote?period=${period}`);
       $("#sd-list").innerHTML = table(r.rows || []);
@@ -1143,16 +1206,19 @@ function openWfEditor(flow, reload) {
 }
 
 // ---------------- 单据套打（订单/收付款单）：字段白名单 + 批量打印 ----------------
-const PRINT_ORDER_FIELDS = ["no", "date", "status", "party", "memo", "prepared", "code", "name", "qty", "price", "rate", "amount", "tax", "linememo", "totals", "sign", "pack"];
-// 报价单不含税、也没有行备注（折算说明在单据级「备注」里），字段白名单里去掉
-// rate / tax / linememo —— 否则套打会打出三列空的「税率 / 税额 / 行备注」。
-const PRINT_QUOTE_FIELDS = ["no", "date", "status", "party", "memo", "prepared", "code", "name", "qty", "price", "amount", "totals", "sign", "pack"];
+const PRINT_ORDER_FIELDS = ["no", "date", "status", "party", "memo", "prepared", "code", "name", "qty", "price", "rate", "amount", "tax", "linememo", "totals", "sign", "terms", "pack"];
+// 报价单默认不打行备注（折算说明在单据级「备注」里），白名单里不放 linememo。
+// 税率/税额（v62 起报价单带税）不在这里写死：显式给了 `fields` 就按这份白名单走，
+// 没给 `fields` 时后端按「本次打印的单里真有税额」自动决定 —— 所以界面走
+// runPrint 时这两列由 printFieldsParam(cfg) 决定，用户在打印设置里勾了才算。
+const PRINT_QUOTE_FIELDS = ["no", "date", "status", "party", "memo", "prepared", "code", "name", "qty", "price", "amount", "totals", "sign", "terms", "pack"];
 const PRINT_RECEIPT_FIELDS = ["no", "date", "status", "party", "fund", "voucher", "memo", "amount", "sign", "pack"];
 const PRINT_LABELS = {
   no: "单号", date: "日期", status: "状态 / 类型", party: "客户·供应商 / 往来单位",
   memo: "备注", prepared: "制单人", code: "存货编码", name: "名称", qty: "数量",
   price: "单价", rate: "税率", amount: "金额", tax: "税额", linememo: "行备注",
   fund: "资金账户", voucher: "关联凭证号", totals: "合计行", sign: "签章栏",
+  terms: "底部固定条款（账套参数里填的那几条）",
   pack: "紧凑分页（多单挤一页，充分利用 A4）",
 };
 function loadPrintCfg(scope, tokens) {

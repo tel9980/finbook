@@ -318,7 +318,15 @@ pub fn create(
 }
 
 /// 批次列表（按时间倒序）。`kind` / `status` 为 None 表示不过滤。
-pub fn list(db: &Db, kind: Option<&str>, status: Option<&str>) -> DbResult<Vec<Batch>> {
+///
+/// `limit` 为 `None` 表示整本账（批次合计要全，少一批就对不平），
+/// 数字只取前 N 批（界面列表）。
+pub fn list(
+    db: &Db,
+    kind: Option<&str>,
+    status: Option<&str>,
+    limit: Option<i64>,
+) -> DbResult<Vec<Batch>> {
     let conn = db.conn();
     let mut sql = format!("SELECT {B_COLS} FROM arap_recon_batch WHERE 1=1");
     let mut args: Vec<String> = Vec::new();
@@ -331,6 +339,9 @@ pub fn list(db: &Db, kind: Option<&str>, status: Option<&str>) -> DbResult<Vec<B
         sql.push_str(&format!(" AND status=?{}", args.len()));
     }
     sql.push_str(" ORDER BY id DESC");
+    if let Some(n) = crate::clamp_limit(limit) {
+        sql.push_str(&format!(" LIMIT {n}"));
+    }
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(rusqlite::params_from_iter(args.iter()), map_batch)?;
     let mut out: Vec<Batch> = rows.collect::<Result<_, _>>()?;
@@ -1163,8 +1174,8 @@ mod tests {
         assert_eq!(b.status, ST_OPEN);
         assert!(b.title.contains("应收"), "默认批次名要带类型：{}", b.title);
         assert_eq!(b.created_by, "u");
-        assert!(list(&db, Some(KIND_AR), None).unwrap().len() == 1);
-        assert!(list(&db, Some(KIND_AP), None).unwrap().is_empty());
+        assert!(list(&db, Some(KIND_AR), None, None).unwrap().len() == 1);
+        assert!(list(&db, Some(KIND_AP), None, None).unwrap().is_empty());
     }
 
     #[test]

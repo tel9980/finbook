@@ -65,6 +65,7 @@ async fn print_settings_survive_save_and_reload() {
     o["print"]["margin_mm"] = json!(20);
     o["print"]["show_page_no"] = json!(false);
     o["print"]["sign_line"] = json!("制表：老李");
+    o["print"]["doc_terms"] = json!("1. 预付 30%\n2. 交期 7 个工作日");
     let (st, body) = put_options(&state, &sid, &o).await;
     assert_eq!(st, StatusCode::OK, "合法参数应保存成功：{body}");
 
@@ -77,6 +78,10 @@ async fn print_settings_survive_save_and_reload() {
     assert_eq!(back["print"]["margin_mm"], 20);
     assert_eq!(back["print"]["show_page_no"], false);
     assert_eq!(back["print"]["sign_line"], "制表：老李");
+    assert_eq!(
+        back["print"]["doc_terms"], "1. 预付 30%\n2. 交期 7 个工作日",
+        "单据固定条款没存住（换行也不能被吃掉）：{back}"
+    );
 }
 
 #[tokio::test]

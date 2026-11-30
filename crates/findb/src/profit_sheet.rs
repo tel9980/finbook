@@ -710,22 +710,41 @@ pub fn report(db: &Db, period: Period) -> DbResult<Sheet> {
 
     // 表外体检：账上这几科（[`COVER_SCOPE`]）的费用，有没有一行都没认领的。
     // 只看**末级**科目：`snap.for_account` 会聚合下级，上下级各算一次就成了双份。
+    //
+    // `chart.is_leaf(code)` 每次调用都会把整张科目表扫一遍挑「下一级」；
+    // 放在逐科目循环里，几百个科目就是几百次全表扫描（`accounts::list` 已经读过
+    // 一遍科目表了，这一步纯属白烧）。改成先一次性算出所有「有下级的编码前缀」。
     let chart = crate::accounts::chart(db)?;
+    let parents: std::collections::BTreeSet<String> = chart
+        .all()
+        .iter()
+        .filter_map(|a| chart.parent_code(&a.code))
+        .collect();
+    let mut mapped_set: std::collections::BTreeSet<String> = mapped.iter().cloned().collect();
+    mapped_set.insert(String::new()); // 兜底：ceiling 查询必须总有元素，否则 range 为空
     let mut uncovered_rows: Vec<Uncovered> = Vec::new();
     let mut uncovered = Money::ZERO;
     for a in crate::accounts::list(db)? {
         // 停用的科目不算：它本来就不该再有发生额，报出来只会让人去翻旧账
-        if a.disabled || !chart.is_leaf(&a.code) {
+        if a.disabled || parents.contains(&a.code) {
             continue;
         }
         if !COVER_SCOPE.iter().any(|p| a.code.starts_with(p)) {
             continue;
         }
-        if mapped
-            .iter()
-            .any(|m| a.code == *m || a.code.starts_with(m.as_str()))
-        {
+        // 已被某行认领（或挂在某行已认领科目之下）的跳过。
+        // `mapped` 是几十条，逐条 `starts_with` 判几百次不痛，但配合上面对
+        // `is_leaf` 的全表扫描就会叠成平方级；这里按「编码前缀最长匹配」预处理，
+        // 判断退化成一次 O(log n) 的 ceiling 查询。
+        // 集合里多塞过一个空串做兜底，而科目编码不会为空，所以这里判等与
+        // 逐条比对 `mapped` 等价，只是从 O(n) 降到 O(log n)。
+        if mapped_set.contains(&a.code) {
             continue;
+        }
+        if let Some(k) = mapped_set.range(..=a.code.clone()).next_back() {
+            if a.code.starts_with(k.as_str()) {
+                continue;
+            }
         }
         let r = snap.for_account(&a.code, None);
         let amount = if a.category == AcctCategory::Income {

@@ -1864,6 +1864,29 @@ pub struct LineMargin {
     pub min_price: Money,
 }
 
+/// 取一个物料的单位成本，附带来源标记（`stock` / `ref` / `none`）。
+///
+/// 顺序是**有讲究的**：先看本期结存单价（尊重该存货自己的计价方法，是账上真实
+/// 算出来的成本），结存为 0 才退到存货档案里的「参考成本」（新存货还没入库时
+/// 手工填的估算价），两者都没数据才返回 0 并标 `none`。
+///
+/// 这个顺序被两处共用（报价行毛利、报价工作台的成本面），所以抽出来而不是各写
+/// 一遍 —— 两处取值顺序一旦走岔，同一张报价单在列表里显示「赚」、在工作台里
+/// 显示「亏」，没人能说清哪个对。
+pub fn item_unit_cost(db: &Db, item: &str, period: Period) -> DbResult<(Money, &'static str)> {
+    let method = crate::business::item_cost_method_opt(db, item)?
+        .unwrap_or(fincore::engine::costing::CostMethod::MovingAverage);
+    let from_stock = crate::business::stock_state(db, item, period, method)?.unit_cost();
+    if from_stock.is_positive() {
+        return Ok((from_stock, "stock"));
+    }
+    let refc = crate::stdcost::item_ref_cost(db, item);
+    if refc.is_positive() {
+        return Ok((refc, "ref"));
+    }
+    Ok((Money::ZERO, "none"))
+}
+
 /// 逐行算成本与毛利（P1-5）。
 ///
 /// 成本取值顺序：本期结存单价（尊重该存货自己的计价方法）→ 存货档案
@@ -1891,20 +1914,7 @@ pub fn line_margin(
         let (cost, source) = match costs.get(&l.item_code) {
             Some(v) => *v,
             None => {
-                let method = crate::business::item_cost_method_opt(db, &l.item_code)?
-                    .unwrap_or(fincore::engine::costing::CostMethod::MovingAverage);
-                let from_stock =
-                    crate::business::stock_state(db, &l.item_code, period, method)?.unit_cost();
-                let v = if from_stock.is_positive() {
-                    (from_stock, "stock")
-                } else {
-                    let refc = crate::stdcost::item_ref_cost(db, &l.item_code);
-                    if refc.is_positive() {
-                        (refc, "ref")
-                    } else {
-                        (Money::ZERO, "none")
-                    }
-                };
+                let v = item_unit_cost(db, &l.item_code, period)?;
                 costs.insert(l.item_code.clone(), v);
                 v
             }
@@ -1933,6 +1943,273 @@ pub fn line_margin(
         });
     }
     Ok(out)
+}
+
+// ===========================================================================
+// 报价工作台（P2-8）：一屏给出「最近报价 / 历史成交 / 当前成本」三联
+// ===========================================================================
+
+/// 报价单状态文案。`customers.rs` 里那份是私有的，跨模块拿不到 ——
+/// 与其把它改成 pub（那会让两个模块互相依赖），不如这里留一份同源的四行。
+fn quo_status_text(s: &str) -> &'static str {
+    match s {
+        "draft" => "草稿",
+        "approved" => "已审批",
+        "converted" => "已转订单",
+        "cancelled" => "已作废",
+        _ => "",
+    }
+}
+
+/// 工作台里一行「最近报价」——只留接电话时真用得到的几列。
+///
+/// 故意**不带** `memo` / `prepared_by` / 明细全文：这个面板是边打电话边看的，
+/// 拖一堆字段进去除了让屏幕更挤没有任何好处，反而会把「上次报多少」埋掉。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct RecentQuote {
+    pub id: i64,
+    pub no: String,
+    pub date: String,
+    pub status: String,
+    pub status_label: String,
+    pub customer_code: String,
+    pub customer_name: String,
+    pub item_code: String,
+    pub item_name: String,
+    pub spec: String,
+    pub qty: Money,
+    pub unit_price: Money,
+    pub tax_rate: Money,
+    pub total_incl: Money,
+    pub valid_until: String,
+    /// 有效期已过（接电话时先说「这价过期了，得重报」）
+    pub expired: bool,
+    pub line_count: i64,
+}
+
+/// 一行「历史成交」——已确认订单里这个物料卖过的最低价/最高价/最近一次。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct DealHistory {
+    pub item_code: String,
+    pub item_name: String,
+    pub times: i64,
+    pub last_date: String,
+    pub last_price: Money,
+    pub min_price: Money,
+    pub max_price: Money,
+}
+
+/// 工作台一屏所需的一切。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct QuoteWorkbench {
+    /// 客户筛选生效时的客户编码（空 = 没筛）
+    pub customer_code: String,
+    pub customer_name: String,
+    /// 最近报价（按日期倒序，最多 `limit` 条）
+    pub recent: Vec<RecentQuote>,
+    /// 历史成交（同一客户 + 物料口径，按最近一次成交倒序）
+    pub deals: Vec<DealHistory>,
+    /// 当前成本（按物料，`quotes` 里出现过的物料去重）
+    pub costs: Vec<LineMargin>,
+    /// 每个物料的历史最低价，前端直接拿去比对，不用自己再算
+    pub warns: Vec<String>,
+}
+
+/// 报价工作台一屏数据（P2-8）。
+///
+/// 现实场景是「客户打电话来问某个东西多少钱」，所以要的是**一屏**：
+/// 这客户上次报的什么价、这货之前卖过他多少钱、现在成本多少。
+/// 三个面各查一次，而不是让业务员在「报价列表 / 订单列表 / 存货查询」
+/// 三页之间来回切 —— 切页的代价是电话那头等 30 秒。
+///
+/// `item` 为空时按客户取最近报价；给了 `item` 则只取该物料的报价与成交。
+pub fn quote_workbench(
+    db: &Db,
+    period: Period,
+    customer_code: &str,
+    item: &str,
+    limit: i64,
+) -> DbResult<QuoteWorkbench> {
+    let limit = limit.clamp(1, 200);
+    let cust = customer_code.trim();
+    let item = item.trim();
+    let mut wb = QuoteWorkbench::default();
+    wb.customer_code = cust.to_string();
+
+    // ---- 1) 最近报价 ----
+    // 按主表筛（客户 / 期间）后再逐单取明细：明细里 item_code 才是准确的，
+    // 主表 item_code 只是首行快照（v62 起多行，快照可能不等于任何一行）。
+    let mut sql = format!("SELECT {Q_COLS} FROM quotation WHERE period=?1");
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(period.ymm())];
+    if !cust.is_empty() {
+        sql.push_str(" AND customer_code=?2");
+        params.push(Box::new(cust.to_string()));
+    }
+    sql.push_str(" ORDER BY date DESC, id DESC LIMIT ?");
+    sql.push_str(&(params.len() + 1).to_string());
+    params.push(Box::new(limit));
+    let mut st = db.conn().prepare(&sql)?;
+    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+    let heads = st
+        .query_map(refs.as_slice(), map_quo)?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(st);
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    for q in heads {
+        if !cust.is_empty() {
+            wb.customer_name = q.customer_name.clone();
+        }
+        let lines = quo_lines(db, q.id)?;
+        // 给了物料就只留含该物料的报价单，且只出那一行 —— 打电话问「某某多少钱」
+        // 时，把同一张单里别的物料也列出来是噪音。
+        let mut picked: Vec<&QuotationLine> = if item.is_empty() {
+            lines.iter().collect()
+        } else {
+            lines.iter().filter(|l| l.item_code == item).collect()
+        };
+        if picked.is_empty() && !item.is_empty() {
+            continue;
+        }
+        if picked.is_empty() {
+            // 老数据（v62 之前）没有明细，退回主表首行快照，别让这些单在
+            // 工作台里凭空消失 —— 业务员会以为「这客户从来没报过价」。
+            if !item.is_empty() && q.item_code != item {
+                continue;
+            }
+            let expired =
+                !q.valid_until.trim().is_empty() && q.valid_until.as_str() < today.as_str();
+            wb.recent.push(RecentQuote {
+                id: q.id,
+                no: q.no.clone(),
+                date: q.date.format("%Y-%m-%d").to_string(),
+                status: q.status.clone(),
+                status_label: quo_status_text(&q.status).to_string(),
+                customer_code: q.customer_code.clone(),
+                customer_name: q.customer_name.clone(),
+                item_code: q.item_code.clone(),
+                item_name: q.item_name.clone(),
+                spec: q.spec.clone(),
+                qty: q.qty,
+                unit_price: q.unit_price,
+                tax_rate: Money::ZERO,
+                total_incl: q.total_incl,
+                valid_until: q.valid_until.clone(),
+                expired,
+                line_count: 1,
+            });
+            continue;
+        }
+        let n = picked.len() as i64;
+        // 一张单里同物料多行时只出第一行（价格通常相同），但 line_count 报真实条数，
+        // 免得业务员以为「就报了这一个」。
+        let l = picked.remove(0);
+        let expired = !q.valid_until.trim().is_empty() && q.valid_until.as_str() < today.as_str();
+        wb.recent.push(RecentQuote {
+            id: q.id,
+            no: q.no.clone(),
+            date: q.date.format("%Y-%m-%d").to_string(),
+            status: q.status.clone(),
+            status_label: quo_status_text(&q.status).to_string(),
+            customer_code: q.customer_code.clone(),
+            customer_name: q.customer_name.clone(),
+            item_code: l.item_code.clone(),
+            item_name: l.item_name.clone(),
+            spec: l.spec.clone(),
+            qty: l.qty,
+            unit_price: l.unit_price,
+            tax_rate: l.tax_rate,
+            total_incl: l.total,
+            valid_until: q.valid_until.clone(),
+            expired,
+            line_count: n,
+        });
+    }
+
+    // ---- 2) 历史成交 ----
+    if !cust.is_empty() {
+        let mut sql = String::from(
+            "SELECT l.item_code, l.item_name, COUNT(*), MAX(o.date),              MIN(l.unit_price), MAX(l.unit_price)              FROM so_line l JOIN sales_order o ON o.id = l.so_id              WHERE o.customer_code = ?1 AND o.status NOT IN ('Cancelled','Draft')",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(cust.to_string())];
+        if !item.is_empty() {
+            sql.push_str(" AND l.item_code = ?2");
+            params.push(Box::new(item.to_string()));
+        }
+        sql.push_str(" GROUP BY l.item_code, l.item_name ORDER BY MAX(o.date) DESC LIMIT 50");
+        let mut st = db.conn().prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+        let rows = st.query_map(refs.as_slice(), |r| {
+            let code: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            let times: i64 = r.get(2)?;
+            let last_date: Option<String> = r.get(3)?;
+            let min_s: String = r.get(4)?;
+            let max_s: String = r.get(5)?;
+            Ok(DealHistory {
+                item_code: code,
+                item_name: name,
+                times,
+                last_date: last_date.unwrap_or_default(),
+                last_price: Money::parse_or_zero(&max_s),
+                min_price: Money::parse_or_zero(&min_s),
+                max_price: Money::parse_or_zero(&max_s),
+            })
+        })?;
+        for r in rows {
+            wb.deals.push(r?);
+        }
+    }
+
+    // ---- 3) 当前成本 ----
+    // 物料来源：最近报价里出现过的 + 明确点名的那个。按首次出现顺序去重。
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut items: Vec<String> = Vec::new();
+    if !item.is_empty() {
+        items.push(item.to_string());
+        seen.insert(item.to_string());
+    }
+    for r in &wb.recent {
+        if !r.item_code.trim().is_empty() && seen.insert(r.item_code.clone()) {
+            items.push(r.item_code.clone());
+        }
+    }
+    for code in items {
+        let (cost, source) = item_unit_cost(db, &code, period)?;
+        let name = wb
+            .recent
+            .iter()
+            .find(|r| r.item_code == code)
+            .map(|r| r.item_name.clone())
+            .unwrap_or_default();
+        // 工作台不谈「这一个报价赚不赚」，只给成本面；毛利率留空（对不上具体单价）。
+        wb.costs.push(LineMargin {
+            item_code: code,
+            item_name: name,
+            cost,
+            cost_source: source.to_string(),
+            ..Default::default()
+        });
+    }
+
+    // ---- 4) 顺口提示 ----
+    // 只给「打了电话会当场被问到」的那几条，别堆成一屏警告。
+    for r in &wb.recent {
+        if r.expired && !r.status_label.contains("作废") {
+            wb.warns.push(format!(
+                "报价单 {} 已过有效期（{}），这价不能再直接报",
+                r.no, r.valid_until
+            ));
+        }
+    }
+    for c in &wb.costs {
+        if c.cost_source == "none" {
+            wb.warns.push(format!(
+                "物料 {} 没有成本数据（未入库也无参考成本），报多少都算不出毛利",
+                c.item_code
+            ));
+        }
+    }
+    Ok(wb)
 }
 
 /// 信用检查：某客户**已确认**订单占用（订单总额 − 已收款）是否超额度。
@@ -3115,6 +3392,242 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(quo_print_memo(&empty), "");
+    }
+
+    #[test]
+    fn quote_workbench_gives_three_faces_in_one_call() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        // 往来单位 + 物料（客户名用于展示）
+        //
+        // 两张报价单：一张过期的（明细两行，一行是本物料），一张新报的
+        let mut expired = Quotation {
+            no: quo_next_no(&db, p).unwrap(),
+            period: p,
+            date: "2026-01-05".parse().unwrap(),
+            customer_code: "C01".into(),
+            customer_name: "客户甲".into(),
+            status: "approved".into(),
+            valid_until: "2026-01-20".into(),
+            lines: vec![
+                QuotationLine {
+                    item_code: "140501".into(),
+                    item_name: "成品".into(),
+                    spec: "1250*250*3".into(),
+                    qty: m("300"),
+                    unit_price: m("0.28"),
+                    tax_rate: m("0.13"),
+                    ..Default::default()
+                },
+                QuotationLine {
+                    item_code: "140502".into(),
+                    item_name: "别的东西".into(),
+                    qty: m("10"),
+                    unit_price: m("99"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let eid = quo_save(&db, &mut expired).unwrap();
+        let mut fresh = Quotation {
+            no: quo_next_no(&db, p).unwrap(),
+            period: p,
+            date: "2026-01-25".parse().unwrap(),
+            customer_code: "C01".into(),
+            customer_name: "客户甲".into(),
+            status: "draft".into(),
+            valid_until: "".into(),
+            lines: vec![QuotationLine {
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                spec: "1250*250*3".into(),
+                qty: m("500"),
+                unit_price: m("0.30"),
+                tax_rate: m("0.13"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fid = quo_save(&db, &mut fresh).unwrap();
+
+        // 历史成交：老订单卖过 0.26 / 0.31
+        let mk_so = |price: &str, date: &str, dump: bool| {
+            let mut so = crate::scm::SalesOrder::new(
+                p,
+                NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
+                "C01",
+                "客户甲",
+                "u",
+            );
+            so.no = crate::scm::so_next_no(&db, p).unwrap();
+            so.lines.push(crate::scm::SoLine {
+                id: 0,
+                so_id: 0,
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                qty_ordered: m("100"),
+                qty_shipped: m("0"),
+                unit_price: m(price),
+                tax_rate: m("0"),
+                amount: m(price),
+                tax_amount: m("0"),
+                memo: String::new(),
+            });
+            let id = crate::scm::so_save(&db, &mut so).unwrap();
+            // 草稿单停在 Draft（不该被当成成交）；其余推进到 Confirmed
+            if !dump {
+                crate::scm::so_set_status(&db, id, crate::scm::SoStatus::Confirmed).unwrap();
+            }
+        };
+        mk_so("0.26", "2026-01-10", false);
+        mk_so("0.31", "2026-01-20", false);
+        // 草稿单 + 作废单各一张，价高得离谱：如果被算进成交，最低/最高价会明显走样
+        mk_so("9.99", "2026-01-22", true);
+        {
+            let mut so = crate::scm::SalesOrder::new(
+                p,
+                NaiveDate::parse_from_str("2026-01-23", "%Y-%m-%d").unwrap(),
+                "C01",
+                "客户甲",
+                "u",
+            );
+            so.no = crate::scm::so_next_no(&db, p).unwrap();
+            so.lines.push(crate::scm::SoLine {
+                id: 0,
+                so_id: 0,
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                qty_ordered: m("1"),
+                qty_shipped: m("0"),
+                unit_price: m("88.88"),
+                tax_rate: m("0"),
+                amount: m("88.88"),
+                tax_amount: m("0"),
+                memo: String::new(),
+            });
+            let id = crate::scm::so_save(&db, &mut so).unwrap();
+            crate::scm::so_set_status(&db, id, crate::scm::SoStatus::Cancelled).unwrap();
+        }
+
+        let wb = quote_workbench(&db, p, "C01", "", 20).unwrap();
+        assert_eq!(wb.customer_name, "客户甲", "客户名要带出来");
+        assert_eq!(wb.recent.len(), 2, "两张报价都要在");
+        assert!(
+            wb.recent.iter().all(|r| r.customer_name == "客户甲"),
+            "每条最近报价也要带客户名（只剩编码，接电话时认不出是谁）：{wb:?}"
+        );
+        assert_eq!(wb.recent[0].id, fid, "按日期倒序：新报在前");
+        assert_eq!(wb.recent[1].id, eid);
+        assert_eq!(wb.recent[1].line_count, 2, "过期那张是两行明细");
+        assert!(wb.recent[1].expired, "2026-01-20 已过期");
+        assert!(!wb.recent[0].expired, "没写有效期 = 长期有效，不算过期");
+        assert!(
+            wb.recent[1].unit_price == m("0.28"),
+            "要取明细里那一行的价，不是主表快照"
+        );
+
+        // 历史成交
+        let d = wb
+            .deals
+            .iter()
+            .find(|d| d.item_code == "140501")
+            .expect("应有成交历史");
+        assert_eq!(d.times, 2, "草稿单和作废单都不算成交");
+        assert_eq!(d.min_price, m("0.26"));
+        assert_eq!(
+            d.max_price,
+            m("0.31"),
+            "草稿单 9.99 / 作废单 88.88 若被算进来，最高价会离谱"
+        );
+        assert_eq!(
+            d.last_date, "2026-01-20",
+            "最近一次成交日期（草稿/作废的日期不能顶上来）"
+        );
+
+        // 成本面：按物料去重，本物料在
+        assert!(
+            wb.costs.iter().any(|c| c.item_code == "140501"),
+            "成本面要含最近报价里出现过的物料"
+        );
+
+        // 只问一个物料：把别的物料挡住
+        let wb2 = quote_workbench(&db, p, "C01", "140501", 20).unwrap();
+        assert_eq!(wb2.recent.len(), 2, "两张单都含 140501");
+        assert!(
+            wb2.deals.iter().all(|d| d.item_code == "140501"),
+            "点名物料后成交只出该物料"
+        );
+        let wb3 = quote_workbench(&db, p, "C01", "140999", 20).unwrap();
+        assert!(wb3.recent.is_empty(), "没报过的物料不该出现在工作台");
+
+        // 没筛客户：全账套最近报价，客户名字段留空
+        let wb4 = quote_workbench(&db, p, "", "", 20).unwrap();
+        assert_eq!(wb4.customer_name, "", "没筛客户时不该显示某个客户名");
+        assert!(wb4.recent.len() >= 2);
+    }
+
+    /// 老数据兜底：v62 之前的报价单没有明细行，工作台不能把它们漏掉。
+    #[test]
+    fn quote_workbench_falls_back_to_head_snapshot_for_old_quotes() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        // 直接按「无明细」形态存一张（quo_save 会给空明细的单补首行兜底，
+        // 所以这里手动插主表，模拟 v62 之前的存量数据）
+        db.conn()
+            .execute(
+                "INSERT INTO quotation(no,period,date,customer_code,customer_name,\
+                 item_code,item_name,qty,unit_price,status,prepared_by,memo,\
+                 total_amount,total_tax,total_incl,valid_until,round_mode,round_to) \
+                 VALUES('BJ202601-777',?1,'2026-01-08','C01','客户甲','140501','成品',\
+                 '10','0.28','approved','','','2.80','0','2.80','','','0.01')",
+                rusqlite::params![p.ymm()],
+            )
+            .unwrap();
+        let wb = quote_workbench(&db, p, "C01", "", 20).unwrap();
+        assert_eq!(wb.recent.len(), 1, "无明细的存量单也要出现在工作台：{wb:?}");
+        let r = &wb.recent[0];
+        assert_eq!(r.item_code, "140501");
+        assert_eq!(r.unit_price, m("0.28"));
+        assert_eq!(r.line_count, 1, "无明细按 1 行算");
+        assert_eq!(r.date, "2026-01-08");
+    }
+
+    /// 成本拿不到时要说清「算不出毛利」，而不是悄悄按 0 算成 100% 毛利。
+    #[test]
+    fn quote_workbench_warns_when_cost_is_unknown() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let mut q = Quotation {
+            no: quo_next_no(&db, p).unwrap(),
+            period: p,
+            date: "2026-01-05".parse().unwrap(),
+            customer_code: "C01".into(),
+            customer_name: "客户甲".into(),
+            lines: vec![QuotationLine {
+                item_code: "NOPE01".into(),
+                item_name: "没入过库的新货".into(),
+                qty: m("1"),
+                unit_price: m("10"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        quo_save(&db, &mut q).unwrap();
+        let wb = quote_workbench(&db, p, "C01", "", 20).unwrap();
+        let c = wb
+            .costs
+            .iter()
+            .find(|c| c.item_code == "NOPE01")
+            .expect("成本面要含这个物料");
+        assert_eq!(c.cost_source, "none", "没数据要老实标 none");
+        assert!(
+            wb.warns
+                .iter()
+                .any(|w| w.contains("NOPE01") && w.contains("算不出毛利")),
+            "要提示算不出毛利，别让人误以为毛利 100%：{:?}",
+            wb.warns
+        );
     }
 
     #[test]
