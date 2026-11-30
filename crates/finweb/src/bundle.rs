@@ -285,4 +285,26 @@ mod tests {
             "脚本之间夹了别的东西时不许折叠"
         );
     }
+
+    /// 用仓库里真实的 index.html 跑一遍：这条最重要 —— 上面几条都是我自己
+    /// 造的小页面，真页面里只要有一行格式不同（缩进、注释位置）就会静默退回
+    /// 18 个标签，而退回是"能用但没省下往返"，不会报任何错。
+    #[test]
+    fn real_index_html_can_be_folded() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
+        let html = std::fs::read_to_string(dir.join("index.html")).expect("读不到 index.html");
+        let scripts = scripts_in_order(&html);
+        assert_eq!(scripts.len(), 18, "真实首页应有 18 个脚本：{scripts:?}");
+        assert!(
+            bundle_ready(&dir, &scripts),
+            "18 个文件应全部在位：{scripts:?}"
+        );
+        let folded = collapse_scripts(&html, &scripts);
+        assert!(
+            folded.is_some(),
+            "真实 index.html 折叠失败 —— 它会静默退回 18 个标签，浏览器省不下往返"
+        );
+        let folded = folded.unwrap();
+        assert_eq!(folded.matches("<script").count(), 1);
+    }
 }
