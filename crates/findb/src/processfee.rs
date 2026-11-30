@@ -427,9 +427,9 @@ pub fn price_for_line(
         } else {
             match calc_unit_of(db, item, &unit)? {
                 Some(c) => (
-                    (qty * c.factor).round_dp(c.scale.clamp(0, SCALE_MAX) as u32),
+                    convert(qty, &c),
                     unit.clone(),
-                    c.factor,
+                    usable_factor(&c),
                     "manual",
                 ),
                 None => {
@@ -1785,15 +1785,25 @@ pub fn import_calc_units(db: &Db, text: &str, who: &str) -> DbResult<PriceImport
             }
         };
         let scale_s = at(&["位数"], 3);
+        // 按吨的折合量（一支 0.000158 吨）留 2 位就是 0 —— 默认值要跟口径走
         let scale = if scale_s.is_empty() {
-            2
+            if is_ton_unit(&unit) {
+                6
+            } else {
+                2
+            }
         } else {
             match scale_s.parse::<i32>() {
                 Ok(v) => v,
                 Err(_) => {
+                    let max = if is_ton_unit(&unit) {
+                        TON_SCALE
+                    } else {
+                        SCALE_MAX
+                    };
                     res.skipped += 1;
                     res.warnings.push(format!(
-                        "第 {line_no} 行：保留位数「{scale_s}」要写 0-{SCALE_MAX} 的整数"
+                        "第 {line_no} 行：保留位数「{scale_s}」要写 0-{max} 的整数"
                     ));
                     continue;
                 }
@@ -1816,8 +1826,17 @@ pub fn import_calc_units(db: &Db, text: &str, who: &str) -> DbResult<PriceImport
             disabled: false,
             memo: String::new(),
         };
+        let was = c.factor == factor;
         match calc_unit_save(db, &mut c) {
             Ok(_) => {
+                if was && is_ton_unit(&c.calc_unit) && c.factor != factor {
+                    // 按吨口径下填的是吨量级（0.000158），会被 1000 倍纠成 0.158 ——
+                    // 不吭声的话用户以为导进去的是原值，报价却差了 1000 倍
+                    res.warnings.push(format!(
+                        "第 {line_no} 行：系数 {factor} 按「1 支 = 多少 kg」理解成了 {} —— 报「每吨 5000」时这里填米重（0.158），不是吨数",
+                        c.factor
+                    ));
+                }
                 if exist.is_some() {
                     res.updated += 1;
                 } else {
@@ -2149,14 +2168,40 @@ pub const SCALE_MAX: i32 = 4;
 pub struct CalcUnit {
     pub id: i64,
     pub item_code: String,
-    /// 计价口径（㎡ / 米 / kg / 只 …）
+    /// 计价口径（㎡ / 米 / kg / 只 / 吨 …）
     pub calc_unit: String,
-    /// 1 个库存单位 = factor 个计价单位
+    /// 1 个库存单位 = factor 个计价单位。
+    /// **吨口径特殊**：这一格存的是单支重量 kg（米重），乘法时才 ÷1000 换成吨。
     pub factor: Money,
-    /// 折算后保留几位小数（0-4）
+    /// 折算后保留几位小数（一般 0-4；吨口径 6-9）
     pub scale: i32,
     pub disabled: bool,
     pub memo: String,
+}
+
+impl CalcUnit {
+    /// 界面上该怎么写这一条：「1 支 = 0.158 kg（按吨记价）」／「1 只 = 0.0234 ㎡」
+    pub fn label(&self) -> String {
+        if is_ton_unit(&self.calc_unit) {
+            format!(
+                "1 {} = {} kg（按吨记价，每吨价 × 米重）",
+                self.item_code,
+                self.factor.fmt_plain()
+            )
+        } else {
+            format!(
+                "1 {} = {} {}",
+                self.item_code,
+                self.factor.fmt_plain(),
+                self.calc_unit
+            )
+        }
+    }
+
+    /// 真正参与乘法的折合量（吨口径下 = 米重 ÷ 1000）
+    pub fn effective_factor(&self) -> Money {
+        usable_factor(self)
+    }
 }
 
 impl Default for CalcUnit {
@@ -2219,8 +2264,30 @@ pub fn calc_unit_save(db: &Db, c: &mut CalcUnit) -> DbResult<i64> {
     if !c.factor.is_positive() {
         return Err(FinError::msg(format!("1 {item} 折合多少 {unit} 必须大于 0")).into());
     }
-    if c.scale < 0 || c.scale > SCALE_MAX {
-        return Err(FinError::msg(format!("保留位数应在 0-{SCALE_MAX} 之间")).into());
+    if is_ton_unit(unit) {
+        // 报吨价的厂手里是米重（一支 0.158 kg）。让他填 0.000158 吨等于赌他不会
+        // 多数三个零 —— 差一位就是 1000 倍，所以这一档的系数一律按 **kg/支** 录，
+        // 乘法时才换成吨（见 usable_factor），库里不转，界面显示什么就是什么。
+        if c.factor >= m_1000() {
+            return Err(FinError::msg(format!(
+                "按吨记价时「1 {item} 折合多少 kg」填的是单支重量（如 0.158），\
+                 现在填了 {} kg —— 这是每支一吨多，多打了几个零吧",
+                c.factor
+            ))
+            .into());
+        }
+        if c.scale < 6 {
+            c.scale = 6;
+        }
+    }
+    // 一般口径 0-4 位够用；按吨的折合量是 0.000158 这种量级，要放到 9 位
+    let scale_max = if is_ton_unit(unit) {
+        TON_SCALE
+    } else {
+        SCALE_MAX
+    };
+    if c.scale < 0 || c.scale > scale_max {
+        return Err(FinError::msg(format!("保留位数应在 0-{scale_max} 之间")).into());
     }
     let tx = db.write_tx()?;
     // 先按 (物料, 口径) 找现成的：同一格重复录不该变成两条
@@ -2292,13 +2359,56 @@ pub fn calc_unit_of(db: &Db, item: &str, unit: &str) -> DbResult<Option<CalcUnit
     }
 }
 
+/// 按吨记价的口径写法。客户嘴里是「每吨 5000」，不会说「每 0.001 kg 5 元」。
+pub const TON_UNITS: &[&str] = &["吨", "t", "吨价"];
+
+/// 吨口径的折合量要留几位：一支 0.158 kg 折成吨是 0.000158，留 4 位就变 0。
+pub const TON_SCALE: i32 = 9;
+
+/// 一吨的 kg 数（只在这里出现一次，免得散落的 1000 被改错）
+fn m_1000() -> Money {
+    Money::parse_or_zero("1000")
+}
+
+/// 是不是按重量（吨）记价的口径
+pub fn is_ton_unit(u: &str) -> bool {
+    let t = u.trim();
+    TON_UNITS.contains(&t)
+}
+
+/// 手录系数真正参与乘法的那个数。
+///
+/// 「吨」这一档是刻意的例外：报吨价的厂手里有的是**米重**（一支 0.158 kg），
+/// 让人把折合量填成 0.000158 等于赌他不会多数或少打三个零 —— 差一位就是 1000 倍。
+/// 所以吨口径下的 `factor` **一律按 kg/支** 入库（叫它米重也行），
+/// 乘法前在这里换成吨。换算只做这一处，库里存什么、界面就显示什么，不会二次除。
+pub fn usable_factor(c: &CalcUnit) -> Money {
+    let f = c.factor;
+    if is_ton_unit(&c.calc_unit) && f.is_positive() {
+        f.checked_div(1000i64)
+            .map(|v| v.round_dp(TON_SCALE as u32))
+            .unwrap_or(f)
+    } else {
+        f
+    }
+}
+
+/// 折算后保留几位。吨口径至少 6 位，否则「1 支」直接折成 0.00 吨、单价算不出来。
+pub fn factor_scale(c: &CalcUnit) -> i32 {
+    if is_ton_unit(&c.calc_unit) {
+        c.scale.clamp(6, TON_SCALE)
+    } else {
+        c.scale.clamp(0, SCALE_MAX)
+    }
+}
+
 /// 数量折算：库存单位 → 计价单位，**先把数量按口径位数抹平，再乘单价**。
 ///
 /// 顺序不能反。对账单上写「300 只 = 7.02 ㎡ × 9.80 = 68.80」，
 /// 客户拿计算器按一遍必须正好是 68.80；先乘后入会出现
 /// 「7.015 × 9.8 = 68.75」与单上的 68.80 对不上，一句「你怎么算的」就说不清。
 pub fn convert(qty: Money, c: &CalcUnit) -> Money {
-    (qty * c.factor).round_dp(c.scale.clamp(0, SCALE_MAX) as u32)
+    (qty * usable_factor(c)).round_dp(factor_scale(c) as u32)
 }
 
 /// 一次「按库存单位报价」的完整过程（前端要把每一步都显示出来）
@@ -2346,7 +2456,7 @@ pub fn quote_with_units(
     if !calc_qty.is_positive() {
         return Err(FinError::msg(format!(
             "折算后只有 {calc_qty} {unit}（系数 {} 太小或数量太少），请核对系数",
-            cu.factor
+            usable_factor(&cu)
         ))
         .into());
     }
@@ -2369,7 +2479,7 @@ pub fn quote_with_units(
         item_code: item.to_string(),
         stock_qty,
         stock_unit,
-        factor: cu.factor,
+        factor: usable_factor(&cu),
         calc_qty,
         calc_unit: unit.to_string(),
         quote: q,
@@ -2425,7 +2535,9 @@ pub struct PriceMatrix {
 }
 
 /// 口径的显示顺序：常用的排前面，没列到的按字典序垫后
-const UNIT_ORDER: &[&str] = &["只", "条", "件", "个", "米", "kg", "公斤", "㎡", "平方"];
+const UNIT_ORDER: &[&str] = &[
+    "只", "条", "件", "个", "米", "kg", "公斤", "吨", "㎡", "平方",
+];
 
 fn unit_rank(u: &str) -> (u8, String) {
     match UNIT_ORDER.iter().position(|x| *x == u) {
@@ -2637,6 +2749,7 @@ fn build_cells(
 //   米 / 米长                        → 第一个尺寸 ÷ 1000（毫米 → 米）
 //   ㎡ / 平方 / 平方米 / 平米         → 前两个尺寸相乘 ÷ 1e6
 //   kg / 公斤 / 千克                 → 三个尺寸相乘 ÷ 1e6 × 密度（g/cm³）
+//   吨 / t                           → 同上再 ÷ 1000（实心件才成立；空心走手录米重）
 //
 // 密度只对重量口径有意义，默认按钢 7.85 g/cm³；客户送来的若是铝件（2.70）、
 // 铜件（8.90），在「密度」那一格改掉即可。
@@ -2714,6 +2827,21 @@ pub fn spec_factor(dims: &[Money], unit: &str, density: Money) -> Option<Money> 
                 .and_then(|v| v.checked_div(1_000_000i64))
                 .and_then(|v| v.checked_mul(density))
                 .map(|v| v.round_dp(4))
+        }
+        // 吨价：借 kg 的实心体积×密度，再除以 1000。
+        // **只对实心件成立**；管材/方管是空心的，几何算出来会高 2-3 倍，
+        // 这种料必须走「折算系数」手录米重（见 is_ton_unit 处的说明）。
+        _ if is_ton_unit(u) => {
+            if n < SPEC_MAX_DIM || !density.is_positive() {
+                return None;
+            }
+            dims[0]
+                .checked_mul(dims[1])
+                .and_then(|v| v.checked_mul(dims[2]))
+                .and_then(|v| v.checked_div(1_000_000i64))
+                .and_then(|v| v.checked_mul(density))
+                .and_then(|v| v.checked_div(1000i64))
+                .map(|v| v.round_dp(TON_SCALE as u32))
         }
         _ => None,
     }
@@ -2924,7 +3052,12 @@ pub fn quote_with_spec(
         unit = r.unit.trim().to_string();
     }
     let (factor, scale, basis, dims_txt) = match calc_unit_of(db, item, &unit)? {
-        Some(cu) if cu.factor.is_positive() => (cu.factor, cu.scale, "manual", String::new()),
+        Some(cu) if cu.factor.is_positive() => (
+            usable_factor(&cu),
+            factor_scale(&cu),
+            "manual",
+            String::new(),
+        ),
         _ => {
             let dims = dims_opt.as_ref().ok_or_else(|| {
                 FinError::msg(format!(
@@ -2933,19 +3066,22 @@ pub fn quote_with_spec(
             })?;
             let label = spec_label(dims);
             let f = spec_factor(dims, &unit, density).ok_or_else(|| {
-                FinError::msg(format!(
-                    "规格 {label} 按「{unit}」算不出折合量：{}",
-                    if matches!(unit.as_str(), "kg" | "公斤" | "千克") {
-                        "按重量算要三维尺寸，还要填密度（钢 7.85、铝 2.70、铜 8.90）".to_string()
-                    } else {
-                        format!("「{unit}」这个口径要 {} 个尺寸", 2)
-                    }
-                ))
+                let why = if is_ton_unit(&unit) {
+                    "按吨算要三维尺寸，还要填密度（钢 7.85、铝 2.70、铜 8.90）。\
+                     空心管/方管算不准 —— 请在「折算系数」里按米重录一条（如 1 支 = 0.158 kg）"
+                        .to_string()
+                } else if matches!(unit.as_str(), "kg" | "公斤" | "千克") {
+                    "按重量算要三维尺寸，还要填密度（钢 7.85、铝 2.70、铜 8.90）".to_string()
+                } else {
+                    format!("「{unit}」这个口径要 2 个尺寸")
+                };
+                FinError::msg(format!("规格 {label} 按「{unit}」算不出折合量：{why}"))
             })?;
-            (f, 4i32, "spec", label)
+            let sc = if is_ton_unit(&unit) { TON_SCALE } else { 4 };
+            (f, sc, "spec", label)
         }
     };
-    let calc_qty = (stock_qty * factor).round_dp(scale.clamp(0, SCALE_MAX) as u32);
+    let calc_qty = (stock_qty * factor).round_dp(scale.clamp(0, TON_SCALE) as u32);
     if !calc_qty.is_positive() {
         return Err(FinError::msg(format!(
             "折算后只有 {calc_qty} {unit}（折合量 {factor} 太小或数量太少），请核对规格/系数"
@@ -3728,6 +3864,64 @@ MB03,米,x,2
     }
 
     #[test]
+    fn 按吨记价只认米重不认吨量() {
+        let db = crate::tests::mem();
+        // 一支 0.158 kg 的型材，客户报「每吨 5000 元」—— 1 支折合 0.000158 吨
+        let mut c = cu("MB01", "吨", "0.158", 2);
+        calc_unit_save(&db, &mut c).unwrap();
+        assert_eq!(c.factor, m("0.158"), "库里存的是米重 kg/支，不折成吨");
+        assert_eq!(c.scale, 6, "吨口径至少要留 6 位，否则折合量变 0");
+        assert_eq!(convert(m("1"), &c), m("0.000158"), "1 支 = 0.000158 吨");
+        // 300 支 = 0.0474 吨；5000 元/吨 → 237.00 元
+        assert_eq!(convert(m("300"), &c), m("0.0474"));
+        // 换成吨价的整过程：5000 元/吨 × 0.0474 吨 = 237.00 元
+        assert_eq!((convert(m("300"), &c) * m("5000")).round2(), m("237.00"));
+        // 千克量级才是米重；把「每吨」直接填进这一格（1500）要拦下，而不是静默差 1000 倍
+        let mut wrong = cu("MB03", "吨", "1500", 6);
+        let err = calc_unit_save(&db, &mut wrong).unwrap_err().to_string();
+        assert!(
+            err.contains("单支重量") || err.contains("一吨"),
+            "要提示这一格填的是单支重量：{err}"
+        );
+    }
+
+    #[test]
+    fn 每吨五千元按米重折成单支价() {
+        let db = crate::tests::mem();
+        // 客户的原话：「每吨 5000 元，米重 0.158 kg/支」→ 一支 0.79 元
+        let mut r = rule("氧化-按吨", "吨", "5000", "0", "0", "0");
+        r.item_code = "MB01".to_string();
+        rule_save(&db, &mut r).unwrap();
+        let mut c = cu("MB01", "吨", "0.158", 6);
+        calc_unit_save(&db, &mut c).unwrap();
+
+        // 一支：0.000158 吨 × 5000 = 0.79 元 —— 客户拿计算器按一遍必须对上
+        let one = quote_with_units(&db, "MB01", "", m("1"), "吨", "", false).unwrap();
+        assert_eq!(one.quote.total, m("0.79"), "1 支 = 0.79 元");
+        assert_eq!(one.factor, m("0.000158"), "折合量按吨显示");
+        assert_eq!(one.calc_qty, m("0.000158"));
+
+        // 一车 300 支 = 0.0474 吨 × 5000 = 237.00 元
+        let bulk = quote_with_units(&db, "MB01", "", m("300"), "吨", "", false).unwrap();
+        assert_eq!(bulk.calc_qty, m("0.0474"));
+        assert_eq!(bulk.quote.total, m("237.00"), "300 支 = 237 元");
+
+        // 单价表那一格是含税价时，税额按 13% 从合计里拆出来
+        let mut taxed = rule("氧化-按吨含税", "吨", "5650", "0", "0", "0");
+        taxed.item_code = "MB02".to_string();
+        taxed.tax_rate = m("0.13");
+        taxed.tax_incl = true;
+        rule_save(&db, &mut taxed).unwrap();
+        let mut c2 = cu("MB02", "吨", "0.158", 6);
+        calc_unit_save(&db, &mut c2).unwrap();
+        let q = quote_with_units(&db, "MB02", "", m("1"), "吨", "", false).unwrap();
+        // 5650 元/吨 × 0.000158 吨 = 0.8927 → 0.89 元（含税），其中税额 0.10
+        assert_eq!(q.quote.amount_incl, m("0.89"));
+        assert_eq!(q.quote.tax, m("0.10"));
+        assert_eq!(q.quote.amount_excl, m("0.79"));
+    }
+
+    #[test]
     fn 系数与口径的字段校验() {
         let db = crate::tests::mem();
         let mut no_item = cu("", "㎡", "1", 2);
@@ -3844,7 +4038,14 @@ MB03,米,x,2
         }
         // 认不出的口径也不猜
         let d = parse_spec("1250*250*3").unwrap();
+        assert_eq!(spec_factor(&d, "看不懂口径", Money::ZERO), None);
+        // 吨是认的，但要有密度；一块 1250*250*3 钢板 = 7.3594 kg = 0.0073594 吨
         assert_eq!(spec_factor(&d, "吨", Money::ZERO), None);
+        assert_eq!(
+            spec_factor(&d, "吨", m("7.85")),
+            Some(m("0.007359375")),
+            "7.3594 kg 折吨要留 9 位，留 4 位就成了 0.0074（差 0.5 元/吨价）"
+        );
     }
 
     #[test]

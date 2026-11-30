@@ -358,7 +358,26 @@ pub(super) async fn list_calc_units(
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::PriceView)?;
     let item = q.get("item").map(|s| s.trim()).unwrap_or("");
-    let units = findb::processfee::calc_unit_list(&user.db, item)?;
+    let rows = findb::processfee::calc_unit_list(&user.db, item)?;
+    // 吨口径存的是米重（kg/支），界面上必须说清「1 支 = 0.158 kg，按吨记价」，
+    // 否则下一个人会以为这一格填的是吨、再打三个零。
+    let units: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "item_code": c.item_code,
+                "calc_unit": c.calc_unit,
+                "factor": c.factor.fmt_plain(),
+                "effective_factor": c.effective_factor().fmt_plain(),
+                "scale": c.scale,
+                "disabled": c.disabled,
+                "memo": c.memo,
+                "label": c.label(),
+                "by_ton": findb::processfee::is_ton_unit(&c.calc_unit),
+            })
+        })
+        .collect();
     Ok(Json(json!({ "units": units })))
 }
 
@@ -380,15 +399,7 @@ pub(super) async fn save_calc_unit(
         memo: req.memo,
     };
     let id = findb::processfee::calc_unit_save(db, &mut c)?;
-    db.log(
-        user.username(),
-        "销售",
-        "折算系数",
-        &format!(
-            "{}：1 {} = {} {}",
-            c.item_code, c.item_code, c.factor, c.calc_unit
-        ),
-    )?;
+    db.log(user.username(), "销售", "折算系数", &c.label())?;
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 

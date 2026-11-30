@@ -907,6 +907,7 @@ async function viewPriceRules(main) {
         <label>数量 <input id="pr-q-qty" style="width:80px" value="1" /></label>
         <label>规格 <input id="pr-q-spec" style="width:120px" placeholder="1250*250*3" title="毫米。没录折算系数时按规格算折合量" /></label>
         <label>口径 <select id="pr-q-unit" style="width:130px"></select></label>
+        <label title="只有按吨/按公斤折算时才用：钢 7.85、铝 2.70、铜 8.90（g/cm³）；空心料请录米重">密度 <input id="pr-q-density" style="width:64px" value="7.85" /></label>
         <label title="不填就按不分档的价算；填了只看这一档">工艺 <input id="pr-q-proc" style="width:100px" placeholder="可空" /></label>
         <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" id="pr-q-rush" /> 加急</label>
         <button class="btn primary sm" id="pr-q-run">试算</button>
@@ -921,14 +922,16 @@ async function viewPriceRules(main) {
     <div class="panel"><h3 style="margin-top:0;font-size:14px">按规格算单价（客户报「2.5 元一米」「80 元一个平方」的时候）</h3>
       <div class="toolbar">
         <label>单价 <input id="pr-sp-rate" style="width:80px" placeholder="2.5" /></label>
-        <label>口径 <select id="pr-sp-unit" style="width:110px">
+        <label>口径 <select id="pr-sp-unit" style="width:120px">
           <option value="米">米</option><option value="㎡">平方</option>
-          <option value="kg">公斤</option><option value="只">只（数件）</option>
+          <option value="kg">公斤</option><option value="吨">吨</option>
+          <option value="只">只（数件）</option>
         </select></label>
         <label title="只有按公斤算才用：钢 7.85、铝 2.70、铜 8.90（g/cm³）">密度 <input id="pr-sp-density" style="width:64px" value="7.85" /></label>
         <button class="btn primary sm" id="pr-sp-run">算单价</button>
       </div>
-      <div class="muted" style="font-size:12px">一行一个规格，单位毫米 —— 从 Excel 整列复制过来就行。算出来的只是每件多少钱，<b>不改单价表</b>。</div>
+      <div class="muted" style="font-size:12px">一行一个规格，单位毫米 —— 从 Excel 整列复制过来就行。算出来的只是每件多少钱，<b>不改单价表</b>。<br>
+        <b>按吨算只对实心件成立</b>（体积 × 密度）；管材、方管是空心的，几何算出来会高两三倍 —— 那种料请在「折算系数」里直接录米重（1 支 = 0.158 kg），别用这一栏。</div>
       <textarea id="pr-sp-text" rows="5" style="width:100%;font-family:ui-monospace,Menlo,monospace;font-size:12px"
         placeholder="1200*80&#10;920*60&#10;1250*250*3"></textarea>
       <div id="pr-sp-out"></div>
@@ -1113,8 +1116,8 @@ async function viewPriceRules(main) {
     box.innerHTML = unitsAll.length
       ? `<table class="grid"><thead><tr><th>物料</th><th>口径</th><th>折算</th><th>保留位</th><th>状态</th><th></th></tr></thead><tbody>${unitsAll
           .map(
-            (u) => `<tr><td>${esc(u.item_code)}</td><td>${esc(u.calc_unit)}</td>
-            <td class="num">1 ${esc(u.item_code)} = ${priceIn(u.factor)} ${esc(u.calc_unit)}</td>
+            (u) => `<tr><td>${esc(u.item_code)}</td><td>${esc(u.calc_unit)}${u.by_ton ? ' <span class="tag">吨价</span>' : ""}</td>
+            <td class="num">${esc(u.label || `1 ${u.item_code} = ${priceIn(u.factor)} ${u.calc_unit}`)}</td>
             <td class="num">${u.scale}</td>
             <td>${u.disabled ? '<span class="tag err">停用</span>' : '<span class="tag ok">启用</span>'}</td>
             <td class="row-actions">${can("price_edit") ? `<button class="btn ghost sm" data-unit-edit="${u.id}">改</button><button class="btn danger sm" data-unit-del="${u.id}">删</button>` : ""}</td></tr>`,
@@ -1238,22 +1241,46 @@ async function viewPriceRules(main) {
     return rows.join("");
   };
 
+  const UNIT_CHOICES = ["只", "条", "件", "个", "支", "片", "套", "根", "米", "kg", "吨", "㎡"];
   const openUnit = (u) => {
     const c = u || { id: 0, item_code: "", calc_unit: "", factor: "0", scale: 2, disabled: false, memo: "" };
     const m = modal(`<h3>${u && u.id ? "修改" : "新增"}折算系数</h3>
       <div class="field"><label>物料编码 *</label><input id="pu-item" value="${esc(c.item_code)}" placeholder="MB01" /></div>
-      <div class="field"><label>计价口径 *</label><input id="pu-unit" value="${esc(c.calc_unit)}" placeholder="㎡ / 米 / kg / 只" /></div>
-      <div class="field"><label>1 个库存单位 = 多少计价单位 *</label><input id="pu-factor" value="${priceIn(c.factor)}" placeholder="0.0234" /></div>
-      <div class="field"><label>折算后保留几位小数（0-4）</label><input id="pu-scale" value="${c.scale}" /></div>
+      <div class="field"><label>计价口径 *</label>
+        <select id="pu-unit">${UNIT_CHOICES.map((v) => `<option value="${v}"${v === c.calc_unit ? " selected" : ""}>${v}</option>`).join("")}<option value=""${UNIT_CHOICES.indexOf(c.calc_unit) < 0 ? " selected" : ""}>其他…</option></select>
+        <input id="pu-unit-other" value="${UNIT_CHOICES.indexOf(c.calc_unit) < 0 ? esc(c.calc_unit) : ""}" placeholder="直接填口径名" style="margin-top:6px"${UNIT_CHOICES.indexOf(c.calc_unit) < 0 ? "" : ' hidden'} /></div>
+      <div class="field"><label id="pu-factor-label">1 个库存单位 = 多少计价单位 *</label><input id="pu-factor" value="${priceIn(c.factor)}" placeholder="0.0234" /></div>
+      <div class="field"><label>折算后保留几位小数</label><input id="pu-scale" value="${c.scale}" /></div>
       <div class="field"><label>备注</label><input id="pu-memo" value="${esc(c.memo || "")}" /></div>
-      <div class="muted" style="font-size:12px">例：300 只工件每只 0.0234 ㎡，就填「㎡ / 0.0234 / 2」—— 开单填 300 只，自动算成 7.02 ㎡。</div>
+      <div class="muted" id="pu-hint" style="font-size:12px"></div>
       <div class="foot"><button class="btn primary" id="pu-save">保存</button><button class="btn ghost" id="pu-cancel">取消</button></div>`);
+    const unitNow = () => {
+      const sel = $("#pu-unit", m).value;
+      return sel === "" ? $("#pu-unit-other", m).value.trim() : sel;
+    };
+    const refreshHint = () => {
+      const un = unitNow();
+      const ton = un === "吨" || un === "t" || un === "吨价";
+      $("#pu-unit-other", m).hidden = $("#pu-unit", m).value !== "";
+      $("#pu-factor-label", m).textContent = ton
+        ? "1 支 = 多少 kg（米重／支重）* —— 填 0.158，不要填 0.000158 吨"
+        : "1 个库存单位 = 多少计价单位 *";
+      $("#pu-factor", m).placeholder = ton ? "0.158" : "0.0234";
+      $("#pu-scale", m).max = ton ? 9 : 4;
+      if (ton && Number($("#pu-scale", m).value) < 6) $("#pu-scale", m).value = 6;
+      $("#pu-hint", m).innerHTML = ton
+        ? "按吨报价：单价表里那一格填<b>元/吨</b>（如 5000），这里填<b>一支的重量</b>（kg）。<br>例：米重 0.158 kg/支、5000 元/吨 → 一支 0.000158 吨 × 5000 = <b>0.79 元</b>。系统会自己把 kg 换成吨，不用你算那三个零。"
+        : "例：300 只工件每只 0.0234 ㎡，就填「㎡ / 0.0234 / 2」—— 开单填 300 只，自动算成 7.02 ㎡。";
+    };
+    $("#pu-unit", m).onchange = refreshHint;
+    $("#pu-unit-other", m).oninput = refreshHint;
+    refreshHint();
     $("#pu-cancel", m).onclick = closeModal;
     $("#pu-save", m).onclick = async () => {
       const body = {
         id: c.id || 0,
         item_code: $("#pu-item", m).value.trim(),
-        calc_unit: $("#pu-unit", m).value.trim(),
+        calc_unit: unitNow(),
         factor: $("#pu-factor", m).value.trim(),
         scale: Number($("#pu-scale", m).value.trim() || 2),
         disabled: !!c.disabled,
@@ -1277,8 +1304,12 @@ async function viewPriceRules(main) {
   const renderUnitSelect = () => {
     const sel = $("#pr-q-unit", main);
     const keep = sel.value;
+    // 「吨」固定出现在列表里：客户报「每吨 5000」的时候，就算价目表里一条吨价规则都
+    // 还没建，也得让人先把口径选出来，否则只能眼睁睁看着它「未定价」。
+    const known = ["只", "件", "米", "kg", "吨", "㎡"];
+    const all = [...known, ...mx.units.filter((u) => !known.includes(u))];
     // 空选项有两个意思：没填规格时 = 按计价数量直接算；填了规格时 = 让规格档自己定口径
-    sel.innerHTML = `<option value="">（由规格决定 / 不折算）</option>${mx.units.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join("")}`;
+    sel.innerHTML = `<option value="">（由规格决定 / 不折算）</option>${all.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join("")}`;
     if (keep) sel.value = keep;
   };
 
@@ -1289,7 +1320,8 @@ async function viewPriceRules(main) {
       <div class="field"><label>名称 *</label><input id="pr-name" value="${esc(c.name)}" /></div>
       <div class="field"><label>物料（留空=任意）</label><input id="pr-item" value="${esc(c.item_code)}" /></div>
       <div class="field"><label>客户（留空=任意）</label><input id="pr-cust2" value="${esc(c.customer_code)}" /></div>
-      <div class="field"><label>计价口径</label><input id="pr-unit" value="${esc(c.unit)}" placeholder="㎡ / 件 / kg / 只" /></div>
+      <div class="field"><label>计价口径</label><input id="pr-unit" value="${esc(c.unit)}" placeholder="㎡ / 件 / kg / 吨 / 只" list="pr-unit-list" />
+        <datalist id="pr-unit-list"><option value="㎡" /><option value="米" /><option value="kg" /><option value="吨" /><option value="件" /><option value="只" /></datalist></div>
       <div class="field"><label>工艺档（留空 = 不分档）</label><input id="pr-proc2" value="${esc(c.process || "")}" placeholder="硬质氧化" /></div>
       <div class="field"><label>单价 *</label><input id="pr-price" value="${esc(c.unit_price)}" /></div>
       <div class="field"><label>起步价（最低收费）</label><input id="pr-min" value="${esc(c.min_charge)}" /></div>
@@ -1560,7 +1592,7 @@ async function viewPriceRules(main) {
     const rush = $("#pr-q-rush", main).checked ? "1" : "0";
     const cust = $("#pr-cust", main).value.trim();
     const spec = $("#pr-q-spec", main).value.trim();
-    const density = $("#pr-sp-density", main).value.trim();
+    const density = (($("#pr-q-density", main) || {}).value || $("#pr-sp-density", main).value || "").trim();
     const proc = ($("#pr-q-proc", main) || { value: "" }).value.trim();
     // 填了规格就走「按规格折算」这条路（口径可以留空 —— 由规格档决定按件还是按米）
     const useSpec = !!spec;

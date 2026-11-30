@@ -39,7 +39,7 @@ use crate::DbError;
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 62;
+pub const SCHEMA_VERSION: i64 = 63;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -2693,6 +2693,8 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             // v62：报价单多行明细 + 单据级税与合计（加列 + 新表；表与索引在函数内建）
             migrate_generic(conn, MIGRATE_V62)?;
             migrate_v62(conn)?;
+            // v63：按吨记价的折算系数统一成「米重 kg/支」（纯数据迁移，无加列）
+            migrate_v63(conn)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -2836,6 +2838,55 @@ fn migrate_v57(conn: &Connection) -> Result<(), DbError> {
         "UPDATE ship_notice SET qty_done=qty WHERE status='shipped' AND qty_done='0'",
         [],
     )?;
+    Ok(())
+}
+
+/// v62 → v63：按吨记价的折算系数改成「米重 kg/支」口径。
+///
+/// v63 之前，按「吨」记价的面板上没有任何约定，录的人只能自己把一支 0.158 kg
+/// 换算成 0.000158 吨填进去；也有人直接填 0.158（以为是 kg），还有人填 158。
+/// 这一版把口径统一成 **其中存 kg/支、乘法时 ÷1000**（见 `processfee::usable_factor`），
+/// 已经按吨录成 0.000158 这种量级的（< 1 且有 6 位以上小数）就地 ×1000 换成 kg，
+/// 数量级明显不是米的（>= 1）保持原样不动 —— 那是别的口径的系数或历史脏数据，
+/// 猜错了会静默差 1000 倍，宁可留着让人在界面上核对。
+fn migrate_v63(conn: &Connection) -> Result<(), DbError> {
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT id, factor FROM item_calc_unit WHERE calc_unit IN ('吨','t','吨价')",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for x in it {
+            rows.push(x?);
+        }
+    }
+    for (id, factor) in rows {
+        let f = fincore::Money::parse_or_zero(&factor);
+        // 只动「明显是按吨录的」（0 < f < 1）。按 kg 录的米重（0.158）也落在这个区间，
+        // 但它一旦是本版之后录的就该保持；用小数位数区分不可靠，所以统一按
+        // 「六位以上小数 = 按吨录的」来判 —— 0.000158 有 6 位，0.158 只有 3 位。
+        let digits = factor
+            .split('.')
+            .nth(1)
+            .map(|x| x.trim_end_matches('0').len())
+            .unwrap_or(0);
+        if f.is_positive() && f < fincore::Money::ONE && digits >= 6 {
+            let kg = (f * fincore::Money::parse_or_zero("1000")).round_dp(6);
+            conn.execute(
+                "UPDATE item_calc_unit SET factor=?1, scale=MAX(scale,6) WHERE id=?2",
+                rusqlite::params![kg.fmt_exact(), id],
+            )?;
+        } else if f.is_positive()
+            && f < fincore::Money::ONE
+            && f >= fincore::Money::parse_or_zero("0.0001")
+        {
+            // 已经是 kg/支 量级（0.0001-1 之间但不是按吨的六位小数），保持，只把位数提到 6
+            conn.execute(
+                "UPDATE item_calc_unit SET scale=MAX(scale,6) WHERE id=?1",
+                rusqlite::params![id],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -3559,6 +3610,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION.to_string());
+    }
+
+    /// v62 → v63：按吨记价的折算系数统一成「米重 kg/支」。
+    ///
+    /// 这是**纯数据迁移**，最容易犯的错误是改得太狠（把用户的 0.158 kg 又 ×1000）
+    /// 或者改得太松（0.000158 吨不换算 → 报价静默差 1000 倍）。三种典型行都要覆盖。
+    #[test]
+    fn old_book_upgrade_converts_ton_factor_to_meter_weight() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(DDL).unwrap();
+        conn.execute_batch(
+            "INSERT INTO item_calc_unit(item_code,calc_unit,factor,scale,memo)
+                 VALUES('MB-TON','吨','0.000158',4,'按吨录的，要换成米重');
+             INSERT INTO item_calc_unit(item_code,calc_unit,factor,scale,memo)
+                 VALUES('MB-KG','吨','0.158',4,'已经是米重，不能再乘 1000');
+             INSERT INTO item_calc_unit(item_code,calc_unit,factor,scale,memo)
+                 VALUES('MB-ODD','吨','1500',2,'数量级明显不是米，别动');
+             INSERT INTO item_calc_unit(item_code,calc_unit,factor,scale,memo)
+                 VALUES('MB-SQ','㎡','0.0234',2,'别的口径不该被碰');
+             INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','62');",
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        let get = |item: &str| -> (String, i64) {
+            conn.query_row(
+                "SELECT factor,scale FROM item_calc_unit WHERE item_code=?1",
+                [item],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (ton, ton_scale) = get("MB-TON");
+        assert_eq!(
+            fincore::Money::parse(&ton).unwrap(),
+            fincore::Money::parse("0.158").unwrap(),
+            "0.000158 吨/支 要换成 0.158 kg/支"
+        );
+        assert!(ton_scale >= 6, "按吨的折合量至少要 6 位小数：{ton_scale}");
+        let (kg, kg_scale) = get("MB-KG");
+        assert_eq!(
+            fincore::Money::parse(&kg).unwrap(),
+            fincore::Money::parse("0.158").unwrap(),
+            "已经是米重的不能被再乘 1000"
+        );
+        assert!(kg_scale >= 6);
+        let (odd, _) = get("MB-ODD");
+        assert_eq!(
+            fincore::Money::parse(&odd).unwrap(),
+            fincore::Money::parse("1500").unwrap(),
+            "数量级 >= 1 的一律不动，猜错就是 1000 倍"
+        );
+        let (sq, sq_scale) = get("MB-SQ");
+        assert_eq!(
+            fincore::Money::parse(&sq).unwrap(),
+            fincore::Money::parse("0.0234").unwrap(),
+            "别的口径不该被迁移碰"
+        );
+        assert_eq!(sq_scale, 2, "别的口径的位数也不该被抬");
+        // 幂等：再跑一次不能再乘一次 1000
+        init(&conn).unwrap();
+        let (again, _) = get("MB-TON");
+        assert_eq!(
+            fincore::Money::parse(&again).unwrap(),
+            fincore::Money::parse("0.158").unwrap(),
+            "重复升级不能反复乘 1000"
+        );
     }
 
     /// v60 的复合索引必须真的建出来，且被优化器选中。

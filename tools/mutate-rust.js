@@ -1845,8 +1845,8 @@ const MUT = [
     file: "crates/findb/src/processfee.rs",
     // 带上一行函数签名：只写这一行的话，quote_with_units 里缩进更深的同样一行
     // 也包含它，replace 会先命中那里，变异成了空操作（shard 5 曾因此判「放过」）。
-    from: "pub fn convert(qty: Money, c: &CalcUnit) -> Money {\n    (qty * c.factor).round_dp(c.scale.clamp(0, SCALE_MAX) as u32)",
-    to: "pub fn convert(qty: Money, c: &CalcUnit) -> Money {\n    qty * c.factor",
+    from: "pub fn convert(qty: Money, c: &CalcUnit) -> Money {\n    (qty * usable_factor(c)).round_dp(factor_scale(c) as u32)",
+    to: "pub fn convert(qty: Money, c: &CalcUnit) -> Money {\n    qty * usable_factor(c)",
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::折算先按位数抹平再乘单价"],
   },
   {
@@ -1961,8 +1961,8 @@ const MUT = [
     // 系统却按规格重算，把人工核对过的数顶掉 —— 这种「帮忙」最招人烦。
     name: "74 手录系数被规格盖掉",
     file: "crates/findb/src/processfee.rs",
-    from: "        Some(cu) if cu.factor.is_positive() => (cu.factor, cu.scale, \"manual\", String::new()),",
-    to: "        Some(_cu) if false => (Money::ZERO, 2, \"manual\", String::new()),",
+    from: "        Some(cu) if cu.factor.is_positive() => (\n            usable_factor(&cu),\n            factor_scale(&cu),\n            \"manual\",\n            String::new(),\n        ),",
+    to: "        Some(_cu) if false => (\n            Money::ZERO,\n            2,\n            \"manual\",\n            String::new(),\n        ),",
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::手录系数优先于规格"],
   },
   {
@@ -1978,8 +1978,9 @@ const MUT = [
     // 按重量算不看密度：密度为 0 时折合量是 0，报价变 0 元，单子看着正常。
     name: "76 按重量算不看密度（密度 0 也照算）",
     file: "crates/findb/src/processfee.rs",
-    from: "            if n < SPEC_MAX_DIM || !density.is_positive() {",
-    to: "            if n < SPEC_MAX_DIM {",
+    // 带上一行 match 分支：厂商口径下吨价分支也是这句，只写这一行会出现两次
+    from: "        \"kg\" | \"公斤\" | \"千克\" => {\n            if n < SPEC_MAX_DIM || !density.is_positive() {",
+    to: "        \"kg\" | \"公斤\" | \"千克\" => {\n            if n < SPEC_MAX_DIM {",
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::规格算重量要密度"],
   },
 
@@ -2200,6 +2201,28 @@ const MUT = [
     from: "        l.calc_qty = p.calc_qty.fmt_qty();",
     to: "        l.calc_qty = String::new();",
     cmd: ["test", "-p", "finweb", "--test", "api", "quotation_price_comes_from_price_list_and_stays"],
+  },
+  // v1.8.133 按吨 × 米重：三个错法，每一个都是 1000 倍的错账
+  {
+    name: "354 吨口径忘了 ÷1000（一支 0.158 kg 当成 0.158 吨）",
+    file: "crates/findb/src/processfee.rs",
+    from: "    if is_ton_unit(&c.calc_unit) && f.is_positive() {\n        f.checked_div(1000i64)",
+    to: "    if false && f.is_positive() {\n        f.checked_div(1000i64)",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::每吨五千元按米重折成单支价"],
+  },
+  {
+    name: "355 吨口径折合量按 2 位抹平（1 支直接变 0.00 吨）",
+    file: "crates/findb/src/processfee.rs",
+    from: "        if c.scale < 6 {\n            c.scale = 6;\n        }",
+    to: "        if false {\n            c.scale = 6;\n        }",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::按吨记价只认米重不认吨量"],
+  },
+  {
+    name: "356 按吨的规格折算不除 1000（吨价按公斤算，差 1000 倍）",
+    file: "crates/findb/src/processfee.rs",
+    from: "        _ if is_ton_unit(u) => {\n            if n < SPEC_MAX_DIM || !density.is_positive() {",
+    to: "        _ if is_ton_unit(u) => {\n            if n < SPEC_MAX_DIM || !density.is_positive() || true {",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::规格写法宽容但看不懂就不猜"],
   },
   // v1.8.97 批量调价：四个错法，用户都会当场踩到
   {
