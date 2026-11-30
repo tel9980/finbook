@@ -1837,6 +1837,104 @@ pub fn customer_item_price_history(
     Ok(Some((last, min)))
 }
 
+// ===========================================================================
+// 报价单行的成本 / 毛利探针
+// ===========================================================================
+
+/// 一行报价的成本与毛利。**只给有「成本作业」权限的人看数字**，
+/// HTTP 层会按 `Perm::CostOps` 把金额掩掉，只留两个布尔红灯。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LineMargin {
+    pub item_code: String,
+    pub item_name: String,
+    /// 单位成本（每**库存单位**，与 unit_price 同口径）
+    pub cost: Money,
+    /// 成本来自哪里：`stock` 结存 / `ref` 存货档案参考成本 / `none` 没数据
+    pub cost_source: String,
+    /// 报价单价（每库存单位，不含税）
+    pub price: Money,
+    pub margin: Money,
+    /// 毛利率（百分数，如 23.50 表示 23.5%）
+    pub margin_rate: Money,
+    /// 报价低于成本
+    pub below_cost: bool,
+    /// 报价低于该客户的历史最低成交价
+    pub below_history: bool,
+    pub last_price: Money,
+    pub min_price: Money,
+}
+
+/// 逐行算成本与毛利（P1-5）。
+///
+/// 成本取值顺序：本期结存单价（尊重该存货自己的计价方法）→ 存货档案
+/// 「参考成本」→ 无。三条都取不到时 `cost_source = "none"` 且**不判**
+/// `below_cost` —— 新上的账套里存货还没入库，零成本会把每一行都标红，
+/// 那样红点就没有信息量了。
+///
+/// 同一物料只重放一次流水（报价单常出现同规格多行，逐行各算一遍纯属浪费）。
+pub fn line_margin(
+    db: &Db,
+    customer_code: &str,
+    period: Period,
+    lines: &[QuotationLine],
+) -> DbResult<Vec<LineMargin>> {
+    let mut costs: std::collections::BTreeMap<String, (Money, &'static str)> =
+        std::collections::BTreeMap::new();
+    let mut out: Vec<LineMargin> = Vec::with_capacity(lines.len());
+    for l in lines {
+        // 空物料行也占一位：返回值与入参**逐位对齐**，前端才能按下标把
+        // 成本/毛利贴回对应那一行。跳过会让下标错位，红点贴错行。
+        if l.item_code.trim().is_empty() {
+            out.push(LineMargin::default());
+            continue;
+        }
+        let (cost, source) = match costs.get(&l.item_code) {
+            Some(v) => *v,
+            None => {
+                let method = crate::business::item_cost_method_opt(db, &l.item_code)?
+                    .unwrap_or(fincore::engine::costing::CostMethod::MovingAverage);
+                let from_stock =
+                    crate::business::stock_state(db, &l.item_code, period, method)?.unit_cost();
+                let v = if from_stock.is_positive() {
+                    (from_stock, "stock")
+                } else {
+                    let refc = crate::stdcost::item_ref_cost(db, &l.item_code);
+                    if refc.is_positive() {
+                        (refc, "ref")
+                    } else {
+                        (Money::ZERO, "none")
+                    }
+                };
+                costs.insert(l.item_code.clone(), v);
+                v
+            }
+        };
+        let price = l.unit_price;
+        let margin = price - cost;
+        let margin_rate = if cost.is_positive() {
+            (margin.checked_div(cost).unwrap_or(Money::ZERO) * 100i64).round2()
+        } else {
+            Money::ZERO
+        };
+        let (last_price, min_price) = customer_item_price_history(db, customer_code, &l.item_code)?
+            .unwrap_or((Money::ZERO, Money::ZERO));
+        out.push(LineMargin {
+            item_code: l.item_code.clone(),
+            item_name: l.item_name.clone(),
+            cost,
+            cost_source: source.to_string(),
+            price,
+            margin,
+            margin_rate,
+            below_cost: cost.is_positive() && price < cost,
+            below_history: min_price.is_positive() && price < min_price,
+            last_price,
+            min_price,
+        });
+    }
+    Ok(out)
+}
+
 /// 信用检查：某客户**已确认**订单占用（订单总额 − 已收款）是否超额度。
 /// 对标金蝶：草稿订单不占用信用（可自由编辑/废弃），确认起才形成承诺；
 /// 返回 (累计占用, 信用额度, 是否超限)。
@@ -2005,6 +2103,133 @@ mod tests {
             q.total_incl,
             "取整后 不含税+税额 必须仍等于价税合计"
         );
+    }
+
+    /// v1.8.134：报价行毛利探针 —— 成本取本期结存单价，低于成本 / 低于该客户历史最低价
+    /// 分别亮红灯；没有成本数据（新账套、存货还没入库）时**不许**把行标红。
+    #[test]
+    fn quotation_line_margin_flags_below_cost_and_below_history() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        // 存货 140501：进 10 件 @100 → 结存单价 100
+        crate::business::stock_insert(
+            &db,
+            &crate::business::StockMove {
+                id: 0,
+                period: p,
+                biz_date: NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+                kind: crate::business::StockKind::Purchase,
+                item: "140501".into(),
+                warehouse: "主仓".into(),
+                batch_no: String::new(),
+                qty: m("10"),
+                price: m("100"),
+                amount: m("1000"),
+                voucher_id: None,
+                memo: String::new(),
+            },
+        )
+        .unwrap();
+        // 客户 C01 历史成交 90 元/件（已确认订单才算数）
+        let mut so = crate::scm::SalesOrder::new(
+            p,
+            NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
+            "C01",
+            "客户A",
+            "张三",
+        );
+        so.no = crate::scm::so_next_no(&db, p).unwrap();
+        so.lines.push(crate::scm::SoLine {
+            id: 0,
+            so_id: 0,
+            item_code: "140501".into(),
+            item_name: "成品".into(),
+            qty_ordered: m("1"),
+            qty_shipped: Money::ZERO,
+            unit_price: m("90"),
+            tax_rate: Money::ZERO,
+            amount: m("90"),
+            tax_amount: Money::ZERO,
+            memo: String::new(),
+        });
+        let so_id = crate::scm::so_save(&db, &mut so).unwrap();
+        crate::scm::so_set_status(&db, so_id, crate::scm::SoStatus::Confirmed).unwrap();
+
+        let lines = vec![
+            // 正常：报价 110 > 成本 100 > 历史最低 90
+            QuotationLine {
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                qty: m("1"),
+                unit_price: m("110"),
+                ..Default::default()
+            },
+            // 低于成本（80 < 100），也低于历史最低（80 < 90）
+            QuotationLine {
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                qty: m("1"),
+                unit_price: m("80"),
+                ..Default::default()
+            },
+            // 95：低于成本 100、高于历史最低 90 —— 只亮第一盏灯
+            QuotationLine {
+                item_code: "140501".into(),
+                item_name: "成品".into(),
+                qty: m("1"),
+                unit_price: m("95"),
+                ..Default::default()
+            },
+            // 没有成本数据的存货：不许判 below_cost
+            QuotationLine {
+                item_code: "NOCOST".into(),
+                item_name: "新存货".into(),
+                qty: m("1"),
+                unit_price: m("1"),
+                ..Default::default()
+            },
+        ];
+        let rows = line_margin(&db, "C01", p, &lines).unwrap();
+        assert_eq!(rows.len(), 4);
+
+        assert_eq!(rows[0].cost, m("100"), "成本取本期结存单价");
+        assert_eq!(rows[0].cost_source, "stock");
+        assert_eq!(rows[0].margin, m("10"));
+        assert_eq!(rows[0].margin_rate, m("10.00"), "10/100 = 10%");
+        assert!(!rows[0].below_cost);
+        assert!(!rows[0].below_history);
+        assert_eq!(rows[0].min_price, m("90"));
+
+        assert_eq!(rows[1].margin, m("-20"));
+        assert_eq!(rows[1].margin_rate, m("-20.00"));
+        assert!(rows[1].below_cost, "80 低于成本 100");
+        assert!(rows[1].below_history, "80 低于历史最低 90");
+
+        assert!(rows[2].below_cost, "95 低于成本 100");
+        assert!(!rows[2].below_history, "95 高于历史最低 90");
+
+        assert_eq!(rows[3].cost_source, "none");
+        assert_eq!(rows[3].cost, Money::ZERO);
+        assert!(!rows[3].below_cost, "没有成本数据时不许把行标红");
+        assert!(!rows[3].below_history, "没有历史成交时不许标红");
+
+        // 空物料行也要占一位：否则前端按下标贴毛利会整列错位
+        let with_blank = vec![
+            QuotationLine {
+                item_code: String::new(),
+                ..Default::default()
+            },
+            QuotationLine {
+                item_code: "140501".into(),
+                qty: m("1"),
+                unit_price: m("110"),
+                ..Default::default()
+            },
+        ];
+        let m2 = line_margin(&db, "C01", p, &with_blank).unwrap();
+        assert_eq!(m2.len(), 2, "空行不能跳过，要占位");
+        assert_eq!(m2[0].cost, Money::ZERO);
+        assert_eq!(m2[1].cost, m("100"), "第二行必须还是 140501 的成本");
     }
 
     /// v62：生命周期 —— 草稿可改/可删；已审批不可改不可删、可作废；任意态可复制成新草稿。

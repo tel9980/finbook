@@ -602,6 +602,23 @@ fn fill_line_from_price_list(
     Ok(None)
 }
 
+/// 毛利探针的服务端裁剪：只有「成本作业」权限才看得见成本与毛利数字。
+///
+/// 无权限者仍拿到两个布尔红灯（低于成本 / 低于历史最低）——那是"这单有问题"
+/// 的提示，不泄露成本；这层若也掩掉，审批人就只能闭眼点通过。
+fn mask_margins(margins: &mut [findb::sales::LineMargin], can_cost: bool) {
+    if can_cost {
+        return;
+    }
+    for m in margins {
+        m.cost = Money::ZERO;
+        m.margin = Money::ZERO;
+        m.margin_rate = Money::ZERO;
+        m.last_price = Money::ZERO;
+        m.min_price = Money::ZERO;
+    }
+}
+
 pub(super) async fn save_quotation(
     State(_state): State<Arc<WebState>>,
     user: CurrentUser,
@@ -686,6 +703,11 @@ pub(super) async fn save_quotation(
     } else {
         Some(warns.join("\n"))
     };
+    // 毛利探针（P1-5）：成本一次性算完，前端行旁显示「成本/毛利/毛利率」，
+    // 低于成本或低于该客户历史最低价的行标红。无「成本作业」权限的只拿到红灯。
+    let mut margins = findb::sales::line_margin(db, &req.customer_code, req.period, &req.lines)?;
+    let can_cost = user.user.can(Perm::CostOps);
+    mask_margins(&mut margins, can_cost);
     // 首行再对一次价目表（多行时只报首行的 kind，全量明细在 price_warn 里逐行列）
     let price_check = req.lines.first().and_then(|l| {
         findb::processfee::check_quote_price(
@@ -708,6 +730,7 @@ pub(super) async fn save_quotation(
         "price_warn": warn,
         "price_check": price_check,
         "price": price,
+        "margins": margins,
     })))
 }
 
@@ -730,12 +753,15 @@ pub(super) async fn update_quotation(
         req.round_to = fincore::Money::parse_or_zero("0.01");
     }
     let id = findb::sales::quo_update(db, &mut req, user.username())?;
+    let mut margins = findb::sales::line_margin(db, &req.customer_code, req.period, &req.lines)?;
+    mask_margins(&mut margins, user.user.can(Perm::CostOps));
     Ok(Json(serde_json::json!({
         "id": id,
         "no": req.no,
         "lines": req.lines,
         "line_count": req.lines.len(),
         "total_incl": req.total_incl.fmt_money(),
+        "margins": margins,
     })))
 }
 
@@ -811,6 +837,50 @@ pub(super) async fn preview_quotation_price(
         density,
     )?;
     Ok(Json(serde_json::json!(p)))
+}
+
+/// 单张报价单的逐行成本与毛利（编辑时打开就刷新一次，不必先保存）。
+pub(super) async fn get_quo_margin(
+    State(_state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    let db = &user.db;
+    let q = findb::sales::quo_get(db, id)?.ok_or_else(|| AppError::not_found("报价单不存在"))?;
+    let mut margins = findb::sales::line_margin(db, &q.customer_code, q.period, &q.lines)?;
+    mask_margins(&mut margins, user.user.can(Perm::CostOps));
+    Ok(Json(serde_json::json!({
+        "no": q.no,
+        "customer_code": q.customer_code,
+        "margins": margins,
+    })))
+}
+
+/// 未保存的草稿行也能算毛利（前端边填边看）：行数据走 POST body。
+pub(super) async fn preview_quo_margin(
+    State(state): State<Arc<WebState>>,
+    user: CurrentUser,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    user.require(Perm::OrderOps)?;
+    let db = &user.db;
+    let customer_code = body
+        .get("customer_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let period = body
+        .get("period")
+        .and_then(|v| v.as_i64())
+        .and_then(|n| fincore::Period::from_ymm_checked(n as i32).ok())
+        .unwrap_or_else(|| current_period(&state, &user));
+    let lines: Vec<findb::sales::QuotationLine> =
+        serde_json::from_value(body.get("lines").cloned().unwrap_or(serde_json::json!([])))
+            .unwrap_or_default();
+    let mut margins = findb::sales::line_margin(db, &customer_code, period, &lines)?;
+    mask_margins(&mut margins, user.user.can(Perm::CostOps));
+    Ok(Json(serde_json::json!({ "margins": margins })))
 }
 
 pub(super) async fn check_quotation_price(
@@ -1143,14 +1213,73 @@ pub(super) async fn print_quotation_form(
     Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
 }
 
-/// 报价单转销售订单（approved → converted）：生成草稿订单，税率 0 可在订单中再调整
+/// 报价单转销售订单（approved → converted）：逐行带税（v1.8.132 起）。
+///
+/// 低于成本 / 低于该客户历史最低价的报价**要二次确认**：这类单转成订单就是
+/// 白干甚至倒贴，业务员多半是算错或让价没走审批。只拦一次、不封死路径 ——
+/// 客户真要放价，带上 `force=1` 再发就是（理由仍会写进操作日志）。
 pub(super) async fn convert_quotation(
     State(_state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
+    body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::OrderOps)?;
     let db = &user.db;
+    // force 认三种写法：true / 1 / "1"。
+    // 只认布尔会踩到一个很现实的坑：前端 `postJson(..., { force: 1 })` 发出去是**数字**
+    // 1（不是 true），strict `as_bool()` 直接返回 None → 用户点了「仍然转单」还是被拦，
+    // 而且第二次报错和第一次一模一样，看起来像按钮坏了。
+    let force = body
+        .as_ref()
+        .and_then(|b| b.get("force"))
+        .map(|v| match v {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            serde_json::Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !force {
+        if let Some(q) = findb::sales::quo_get(db, id)? {
+            let margins = findb::sales::line_margin(db, &q.customer_code, q.period, &q.lines)?;
+            let bad: Vec<String> = margins
+                .iter()
+                .filter(|m| m.below_cost || m.below_history)
+                .map(|m| {
+                    let name = if m.item_name.trim().is_empty() {
+                        m.item_code.as_str()
+                    } else {
+                        m.item_name.as_str()
+                    };
+                    let mut why: Vec<String> = Vec::new();
+                    if m.below_cost {
+                        why.push(format!(
+                            "低于成本 {}（报价 {}，亏 {}）",
+                            m.cost.fmt_money(),
+                            m.price.fmt_money(),
+                            m.margin.abs().fmt_money()
+                        ));
+                    }
+                    if m.below_history {
+                        why.push(format!(
+                            "低于历史最低 {}（报价 {}）",
+                            m.min_price.fmt_money(),
+                            m.price.fmt_money()
+                        ));
+                    }
+                    format!("【{}】{}", name, why.join("，"))
+                })
+                .collect();
+            if !bad.is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "这张报价有 {} 行亏本或低于历史最低，确认要转到订单吗？\n{}\n\n确实要放价的，带 force=1 再提交一次。",
+                    bad.len(),
+                    bad.join("\n")
+                )));
+            }
+        }
+    }
     let so_id = findb::sales::quo_to_order(db, id, user.username())?;
     db.log(
         user.username(),

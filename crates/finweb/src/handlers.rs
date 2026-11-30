@@ -622,6 +622,8 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/sales/quote/:id/price-check",
             get(check_quotation_price),
         )
+        .route("/api/sales/quote/:id/margin", get(get_quo_margin))
+        .route("/api/sales/quote/margin", post(preview_quo_margin))
         .route("/api/sales/quote/price", get(preview_quotation_price))
         .route("/api/sales/quote/print-form", get(print_quotation_form))
         .route("/api/sales/quote/reconcile", get(get_quo_reconcile))

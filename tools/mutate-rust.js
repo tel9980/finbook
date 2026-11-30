@@ -2224,6 +2224,49 @@ const MUT = [
     to: "        _ if is_ton_unit(u) => {\n            if n < SPEC_MAX_DIM || !density.is_positive() || true {",
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::规格写法宽容但看不懂就不猜"],
   },
+  // v1.8.134（P1-5）报价毛利预警：漏哪种都会让亏本单悄悄转成订单
+  {
+    name: "357 成本不取库存成本、直接拿参考成本（算错成本源）",
+    file: "crates/findb/src/sales.rs",
+    from: "                let v = if from_stock.is_positive() {",
+    to: "                let v = if false {",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_line_margin_flags_below_cost_and_below_history"],
+  },
+  {
+    name: "358 忘了比对历史最低价（低于历史价不提示）",
+    file: "crates/findb/src/sales.rs",
+    from: "            below_history: min_price.is_positive() && price < min_price,",
+    to: "            below_history: false,",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_line_margin_flags_below_cost_and_below_history"],
+  },
+  {
+    name: "359 毛利率按售价当分母（毛利 10 / 售价 110 报成 9.09%，应为 10%）",
+    file: "crates/findb/src/sales.rs",
+    from: "            (margin.checked_div(cost).unwrap_or(Money::ZERO) * 100i64).round2()",
+    to: "            (margin.checked_div(price).unwrap_or(Money::ZERO) * 100i64).round2()",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_line_margin_flags_below_cost_and_below_history"],
+  },
+  {
+    name: "360 空物料行被跳过（毛利贴错行，红点标到别人头上）",
+    file: "crates/findb/src/sales.rs",
+    from: "        if l.item_code.trim().is_empty() {\n            out.push(LineMargin::default());\n            continue;\n        }",
+    to: "        if l.item_code.trim().is_empty() {\n            continue;\n        }",
+    cmd: ["test", "-p", "findb", "--lib", "sales::tests::quotation_line_margin_flags_below_cost_and_below_history"],
+  },
+  {
+    name: "361 没有成本权限也能看成本（掩码失效，成本直出给录单员）",
+    file: "crates/finweb/src/handlers/sales.rs",
+    from: "    if can_cost {\n        return;\n    }",
+    to: "    if true {\n        return;\n    }",
+    cmd: ["test", "-p", "finweb", "--test", "api", "quotation_line_margin_over_http_masks_cost_for_non_cost_roles"],
+  },
+  {
+    name: "362 亏本单不拦就转订单（force 成了摆设，二次确认形同虚设）",
+    file: "crates/finweb/src/handlers/sales.rs",
+    from: "    if !force {\n        if let Some(q) = findb::sales::quo_get(db, id)? {",
+    to: "    if false {\n        if let Some(q) = findb::sales::quo_get(db, id)? {",
+    cmd: ["test", "-p", "finweb", "--test", "api", "quotation_line_margin_over_http_masks_cost_for_non_cost_roles"],
+  },
   // v1.8.97 批量调价：四个错法，用户都会当场踩到
   {
     name: "101 批量调价不按格分组（不同物料的价挤成一条）",

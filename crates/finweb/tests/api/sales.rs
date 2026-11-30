@@ -3769,3 +3769,181 @@ async fn invoice_saves_parse_provenance() {
     assert_eq!(row["item_summary"], "办公用品", "{r}");
     assert_eq!(row["seller_tax_no"], "91330000X", "{r}");
 }
+
+/// v1.8.134（P1-5）：报价行的成本 / 毛利探针 —— 低于成本、低于该客户历史最低价
+/// 分别亮红灯；没有「成本作业」权限的人拿不到成本与毛利数字，但红灯照样看得见。
+#[tokio::test]
+async fn quotation_line_margin_over_http_masks_cost_for_non_cost_roles() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    // 造出「成本 100」的存货：140501 采购入库 10 件 @100
+    let db = state.db_for("b1").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO stock_move(period,biz_date,kind,item,warehouse,batch_no,qty,price,amount,voucher_id,memo)
+             VALUES(202601,'2026-01-05','purchase','140501','01','', '10','100','1000',NULL,'')",
+            [],
+        )
+        .unwrap();
+    // 该客户的历史最低成交价 90（已确认订单）
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/so",
+            &sid,
+            serde_json::json!({
+                "period": 202601, "date": "2026-01-08", "customer_code": "C01",
+                "customer_name": "客户甲", "status": "Draft", "memo": "",
+                "lines": [{ "item_code": "140501", "item_name": "成品",
+                            "qty_ordered": "1", "unit_price": "90", "tax_rate": "0" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let so_id = serde_json::from_str::<serde_json::Value>(&body_string(resp).await).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/sales/so/{so_id}/transition"),
+            &sid,
+            serde_json::json!({ "status": "Confirmed" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+
+    // 报价 80：既低于成本 100、又低于历史最低 90
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/quote",
+            &sid,
+            serde_json::json!({
+                "id": 0, "period": 202601, "date": "2026-02-01",
+                "customer_code": "C01", "customer_name": "客户甲", "status": "draft",
+                "lines": [{ "item_code": "140501", "item_name": "成品",
+                            "qty": "1", "unit_price": "80" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let qid = v["id"].as_i64().unwrap();
+    let m = &v["margins"][0];
+    assert_eq!(money_num(m["cost"].as_str().unwrap()), 100.0);
+    assert_eq!(money_num(m["margin"].as_str().unwrap()), -20.0);
+    assert!(m["below_cost"].as_bool().unwrap(), "80 低于成本 100: {b}");
+    assert!(
+        m["below_history"].as_bool().unwrap(),
+        "80 低于历史最低 90: {b}"
+    );
+
+    // 转订单要先二次确认：不带 force 直接 400，带 force 才放行
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/sales/quote/{qid}/approve"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/sales/quote/{qid}/to-order"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "亏本报价转订单要先确认：{b}");
+    assert!(b.contains("低于成本"), "要说清哪一行低于成本多少：{b}");
+    assert!(b.contains("force=1"), "要告诉人怎么放行：{b}");
+
+    // 无「成本作业」权限的录单员：成本/毛利用途的数字全为 0，两个红灯还在
+    //
+    // 账号必须**先在平台身份库开通**，`/api/users` 只把已有平台账号绑进账套
+    // （直接调 /api/users 会报「该账号尚未开通」）。这里走测试专用捷径直接落身份库。
+    state
+        .realm
+        .create_user(
+            "costless",
+            "录单",
+            "Test12345",
+            false,
+            false,
+            &fincore::user::PasswordPolicy::default(),
+        )
+        .expect("建平台账号失败");
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/users",
+            &sid,
+            serde_json::json!({
+                "username": "costless", "display_name": "录单",
+                "password": "", "role": "order_clerk",
+                "deny_perms": ["cost_ops"], "must_change_pwd": false
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    let (st, clerk) = login(&state, "costless", "Test12345").await;
+    assert_eq!(st, StatusCode::OK);
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/change-password",
+            &clerk,
+            serde_json::json!({ "old": "Test12345", "new": "Pass123456" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(select_book(&state, &clerk, "b1").await, StatusCode::OK);
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(
+            &format!("/api/sales/quote/{qid}/margin"),
+            &clerk,
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let m = &v["margins"][0];
+    assert_eq!(
+        money_num(m["cost"].as_str().unwrap()),
+        0.0,
+        "无成本权限时成本必须置零：{b}"
+    );
+    assert_eq!(money_num(m["margin"].as_str().unwrap()), 0.0);
+    assert_eq!(money_num(m["margin_rate"].as_str().unwrap()), 0.0);
+    assert!(
+        m["below_cost"].as_bool().unwrap(),
+        "红灯本身不泄露成本，必须留着：{b}"
+    );
+
+    // 放行路径：带 force 转单成功
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/sales/quote/{qid}/to-order"),
+            &sid,
+            serde_json::json!({ "force": 1 }),
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "带 force 应放行：{b}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&b).unwrap()["so_id"]
+            .as_i64()
+            .is_some()
+    );
+}

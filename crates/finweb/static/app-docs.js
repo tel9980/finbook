@@ -368,11 +368,24 @@ async function viewSoDoc(main) {
       if ($("#quo-chkall")) $("#quo-chkall").onclick = (e) => { $all(".quo-chk").forEach((c) => { c.checked = e.target.checked; }); };
       $("#quo-print").onclick = () => runPrint("/api/sales/quote/print-form", ".quo-chk", "order", PRINT_QUOTE_FIELDS);
       $all("[data-quo-toorder]").forEach((b) => b.onclick = async () => {
+        const id = b.dataset.quoToorder;
         try {
-          const r = await postJson(`/sales/quote/${b.dataset.quoToorder}/to-order`, {});
+          const r = await postJson(`/sales/quote/${id}/to-order`, {});
           toast(`已生成销售订单 #${r.so_id}（草稿，可在上方订单列表确认执行）`, "ok");
           load();
-        } catch (e) { toast(e.message, "err"); }
+          return;
+        } catch (e) {
+          // 低于成本 / 低于历史最低：服务端拦一次，把逐行原因摆出来让人自己决定。
+          // 不是「不许放价」，是「放价前先看一眼」——所以确认后带 force=1 重发。
+          const msg = String(e.message || "");
+          if (!/亏本|低于历史最低|force=1/.test(msg)) { toast(msg, "err"); return; }
+          if (!(await confirmDialog(`${msg}\n\n仍然转成订单？`, true))) return;
+          try {
+            const r2 = await postJson(`/sales/quote/${id}/to-order`, { force: 1 });
+            toast(`已按放价转成销售订单 #${r2.so_id}`, "ok");
+            load();
+          } catch (e2) { toast(e2.message, "err"); }
+        }
       });
     } catch (e) { $("#sd-list").innerHTML = `<div class="muted" style="color:var(--err)">${esc(e.message)}</div>`; }
     if (can("report")) {
@@ -429,9 +442,57 @@ async function viewSoDoc(main) {
     else { amount = gross; tax = Math.round(amount * rate * 100) / 100; total = Math.round((amount + tax) * 100) / 100; }
     return { amount, tax, total };
   };
+  // P1-5 毛利探针：服务端算，前端只贴。成本/毛利数字仅「成本作业」权限可见
+  // （服务端已按权限把数字置零，这里再按 can() 决定显示还是显示「—」）。
+  let quoMargins = [];
+  const marginOf = (i) => quoMargins[i] || {};
+  const marginFlag = (m) => {
+    const t = [];
+    if (m.below_cost) t.push(`<span class="tag err">低于成本</span>`);
+    if (m.below_history) t.push(`<span class="tag warn">低于历史最低</span>`);
+    return t.join(" ");
+  };
+  // 增量刷新：行内输入时不整表重画（会丢焦点），只把成本/毛利那四格和行底色改掉。
+  const setMarginCells = (i) => {
+    const tr = document.querySelector(`#quo-editor tbody tr[data-quo-row="${i}"]`);
+    if (!tr) return;
+    const tds = tr.querySelectorAll("td");
+    // 末四格是 成本 / 毛利 / 毛利率 / 毛利预警（倒数第 5 是 合计，最后是操作按钮）
+    const html = marginCells(i);
+    const box = document.createElement("tr");
+    box.innerHTML = html;
+    const fresh = Array.from(box.children);
+    const start = tds.length - 5;
+    fresh.forEach((td, k) => { if (tds[start + k]) tds[start + k].replaceWith(td); });
+    if (marginOf(i).below_cost) tr.style.background = "var(--err-bg)"; else tr.style.background = "";
+  };
+  const refreshQuoMargins = async () => {
+    const lines = quo.lines.filter((l) => l.item_code).map((l) => ({
+      ...l, qty: moneyStr(l.qty), unit_price: moneyStr(l.unit_price),
+      tax_rate: moneyStr(l.tax_rate), round_to: moneyStr(l.round_to) || "0.01",
+    }));
+    if (!lines.length) { quoMargins = []; return; }
+    try {
+      const r = await postJson("/sales/quote/margin", {
+        customer_code: quo.customer_code, period: ymm(state.current || ""), lines,
+      });
+      quoMargins = r.margins || [];
+      quo.lines.forEach((l, i) => setMarginCells(i));
+    } catch (e) { /* 毛利是辅助信息，算不出来不该挡住开单 */ }
+  };
+  const marginCells = (i) => {
+    const m = marginOf(i);
+    if (!can("cost_ops")) return `<td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td>${marginFlag(m)}</td>`;
+    const cost = m.cost, margin = m.margin, rate = m.margin_rate;
+    const has = m.cost_source && m.cost_source !== "none";
+    return `<td class="num">${has ? fmtMoney(cost) : `<span class="muted">无成本</span>`}</td>
+      <td class="num" style="${m.below_cost ? "color:var(--err)" : ""}">${has ? fmtMoney(margin) : "—"}</td>
+      <td class="num" style="${m.below_cost ? "color:var(--err)" : ""}">${has ? esc(rate) : "—"}</td>
+      <td>${marginFlag(m)}</td>`;
+  };
   const quoRowHtml = (l, i) => {
     const c = calcLine(l);
-    return `<tr>
+    return `<tr data-quo-row="${i}"${marginOf(i).below_cost ? ' style="background:var(--err-bg)"' : ""}>
       <td><input data-qf="item_code" data-i="${i}" value="${esc(l.item_code || "")}" style="width:88px" placeholder="物料编码" /></td>
       <td><input data-qf="item_name" data-i="${i}" value="${esc(l.item_name || "")}" style="width:96px" placeholder="名称" /></td>
       <td><input data-qf="spec" data-i="${i}" value="${esc(l.spec || "")}" style="width:96px" placeholder="1250*250*3" /></td>
@@ -444,6 +505,7 @@ async function viewSoDoc(main) {
       <td class="num">${fmtMoney(c.amount)}</td>
       <td class="num">${fmtMoney(c.tax)}</td>
       <td class="num"><b>${fmtMoney(c.total)}</b></td>
+      ${marginCells(i)}
       <td class="row-actions"><button class="btn ghost sm" data-quo-calc="${i}">算价</button><button class="btn ghost sm" data-quo-rowdel="${i}">删</button></td>
     </tr>`;
   };
@@ -462,8 +524,8 @@ async function viewSoDoc(main) {
         <label>到 <input id="quo-roundto" style="width:60px" value="${esc(quo.round_to || "0.01")}" title="取整步长，如 1=抹到元、0.1=抹到角" /></label>
         <label>备注 <input id="quo-memo" style="width:150px" value="${esc(quo.memo || "")}" /></label>
       </div>
-      <div style="overflow-x:auto;margin-top:8px"><table class="grid"><thead><tr><th>存货</th><th>名称</th><th>规格</th><th>口径</th><th>工艺</th><th>数量</th><th>单价</th><th>税率%</th><th>含税</th><th class="num">金额(约)</th><th class="num">税额(约)</th><th class="num">合计(约)</th><th></th></tr></thead>
-      <tbody>${quo.lines.map((l, i) => quoRowHtml(l, i)).join("") || `<tr><td colspan="13" class="muted">还没有明细 —— 点下面「加一行」</td></tr>`}</tbody></table></div>
+      <div style="overflow-x:auto;margin-top:8px"><table class="grid"><thead><tr><th>存货</th><th>名称</th><th>规格</th><th>口径</th><th>工艺</th><th>数量</th><th>单价</th><th>税率%</th><th>含税</th><th class="num">金额(约)</th><th class="num">税额(约)</th><th class="num">合计(约)</th><th class="num">成本</th><th class="num">毛利</th><th class="num">毛利率%</th><th>毛利预警</th><th></th></tr></thead>
+      <tbody>${quo.lines.map((l, i) => quoRowHtml(l, i)).join("") || `<tr><td colspan="17" class="muted">还没有明细 —— 点下面「加一行」</td></tr>`}</tbody></table></div>
       <div class="toolbar" style="margin-top:8px"><button class="btn ghost sm" id="quo-addrow">＋ 加一行</button><span class="grow"></span><span class="muted">不含税合计 <b>${fmtMoney(sum.amt)}</b> · 税额 <b>${fmtMoney(sum.tax)}</b> · 价税合计 <b>${fmtMoney(sum.tot)}</b>（以服务端为准）</span></div>
       <div id="quo-warn" class="muted" style="margin-top:6px"></div>
     </div>`;
@@ -475,7 +537,12 @@ async function viewSoDoc(main) {
       inp.addEventListener(ev, () => {
         if (!quo.lines[i]) return;
         quo.lines[i][f] = inp.type === "checkbox" ? inp.checked : inp.value.trim();
-        if (ev === "change") renderQuoEditor();
+        if (ev === "change") { renderQuoEditor(); return; }
+        // 影响毛利的三个字段：填完就补算这一行（只改成本毛利四格，不整表重画，免得丢焦点）
+        if (f === "item_code" || f === "qty" || f === "unit_price") {
+          clearTimeout(refreshQuoMargins._t);
+          refreshQuoMargins._t = setTimeout(refreshQuoMargins, 450);
+        }
       });
     });
     $all("[data-quo-rowdel]", el).forEach((b) => b.onclick = () => { quo.lines.splice(parseInt(b.dataset.quoRowdel, 10), 1); renderQuoEditor(); });
@@ -530,7 +597,8 @@ async function viewSoDoc(main) {
         const r = quo.id
           ? await api(`/sales/quote/${quo.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
           : await postJson("/sales/quote", payload);
-        toast(r && r.price_warn ? "已保存，但有的行和价目表对不上（见下方提示）" : "已保存报价单", "ok");
+        const bad = (r && r.margins || []).filter((m) => m && (m.below_cost || m.below_history));
+        toast(r && r.price_warn ? "已保存，但有的行和价目表对不上（见下方提示）" : (bad.length ? `已保存，但有 ${bad.length} 行亏本或低于历史最低价` : "已保存报价单"), bad.length ? "err" : "ok");
         const warn = r && r.price_warn;
         quo = QUO_EMPTY();
         await load();
@@ -557,6 +625,7 @@ async function viewSoDoc(main) {
     renderQuoEditor();
     const ed = $("#quo-editor");
     if (ed) ed.scrollIntoView({ behavior: "smooth", block: "start" });
+    refreshQuoMargins();
   };
   openQuoEditor(null);
 
