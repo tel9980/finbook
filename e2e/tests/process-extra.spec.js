@@ -108,7 +108,8 @@ test("加工费单价：矩阵、折算、起步价兜底、加急费", async ({
   // 折算系数：1 只 = 0.0234 ㎡。开单填 300 只，系统自己折成 7.02 ㎡。
   await page.click("#pr-new-unit");
   await page.fill("#pu-item", "MB01");
-  await page.fill("#pu-unit", "㎡");
+  // v1.8.133 起口径是下拉（吨要单独给提示与位数），不能再 fill
+  await page.selectOption("#pu-unit", "㎡");
   await page.fill("#pu-factor", "0.0234");
   await page.fill("#pu-scale", "2");
   await page.click("#pu-save");
@@ -139,6 +140,37 @@ test("加工费单价：矩阵、折算、起步价兜底、加急费", async ({
     (afterBad.rules || []).map((r) => r.name),
     "加急率越界的规则不该存进去",
   ).toHaveLength(1);
+
+  // 按吨记价：客户报 5000 元/吨，一支米重 0.158 kg → 单支 0.79 元。
+  // 这一格填的是 kg/支（米重），系统自己折成吨，界面上要把这句说清楚。
+  await page.click("#pr-new-unit");
+  await page.fill("#pu-item", "MB-TON");
+  await page.selectOption("#pu-unit", "吨");
+  await expect(page.locator("#pu-factor-label")).toContainText("米重", { timeout: 15_000 });
+  await expect(page.locator("#pu-scale")).toHaveValue("6", { timeout: 15_000 });
+  await page.fill("#pu-factor", "0.158");
+  await page.click("#pu-save");
+  await expect(page.locator("#pr-units")).toContainText("吨价", { timeout: 15_000 });
+  await expect(page.locator("#pr-units")).toContainText("米重", { timeout: 15_000 });
+
+  // 一条 5000 元/吨 的规则，配上米重后 1 支 = 0.79 元
+  await page.click("#pr-new");
+  await page.fill("#pr-name", "氧化-按吨");
+  await page.fill("#pr-item", "MB-TON");
+  await page.fill("#pr-unit", "吨");
+  await page.fill("#pr-price", "5000");
+  await page.fill("#pr-min", "0");
+  await page.fill("#pr-rfee", "0");
+  await page.fill("#pr-rrate", "0");
+  await page.click("#pr-save");
+
+  await page.fill("#pr-q-item", "MB-TON");
+  await page.fill("#pr-q-qty", "1");
+  await page.selectOption("#pr-q-unit", "吨");
+  await page.fill("#pr-q-density", "7.85");
+  await page.click("#pr-q-run");
+  // 1 支 = 0.000158 吨 × 5000 = 0.79 元
+  await expect(page.locator("#pr-q-out")).toContainText("0.79", { timeout: 15_000 });
 });
 
 
