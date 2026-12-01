@@ -23,6 +23,8 @@ quick-xml = { workspace = true }
 pdf-extract = { workspace = true }
 rqrr = { workspace = true }
 image = { workspace = true }
+# OFD 版式文档（数电发票常见格式）解析，只用来抽文字
+ofd-core = { workspace = true }
 # 纯文本 / PDF 文本层的字段抽取用正则（lock 里已有 1.13，不新增包）
 regex = "1"
 

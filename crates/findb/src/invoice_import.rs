@@ -42,7 +42,8 @@ pub struct ParsedInvoice {
     pub channel: String,
     /// 实际生效的引擎：xml / json / pdf / qr / qr+ocr / none
     pub engine: String,
-    /// 0~1，仅图片通道有意义的置信度（结构化通道恒为 "1"）
+    /// 0~1 的置信度（十进制字符串）。结构化通道按核心字段命中率算，
+    /// 缺字段会掉分；OCR/二维码通道按命中率与引擎置信度加权。
     pub confidence: String,
     pub needs_review: bool,
     /// 解析过程中值得让用户看见的提示（如「PDF 无文本层」已被拒，不会走到这里）
@@ -188,6 +189,7 @@ const K_SELLER_TAX: &[&str] = &[
     "seller_tax_no",
     "销售方纳税人识别号",
     "销方识别号",
+    "销售方税号",
 ];
 const K_BUYER_TAX: &[&str] = &[
     "BuyerTaxNo",
@@ -195,6 +197,7 @@ const K_BUYER_TAX: &[&str] = &[
     "buyer_tax_no",
     "购买方纳税人识别号",
     "购方识别号",
+    "购买方税号",
 ];
 const K_ITEM: &[&str] = &[
     "ItemName",
@@ -233,10 +236,18 @@ fn decide_kind(flat: &[(String, String)], company: &str, warns: &mut Vec<String>
     let buyer = pick(flat, K_BUYER).unwrap_or("");
     let company = company.trim();
     if !company.is_empty() {
-        if seller.contains(company) {
+        let s_hit = seller.contains(company);
+        let b_hit = buyer.contains(company);
+        if s_hit && b_hit {
+            warns.push(format!(
+                "购销双方都是本企业「{company}」，像是内部/关联方票据，请确认是否需要入账"
+            ));
             return "out".to_string();
         }
-        if buyer.contains(company) {
+        if s_hit {
+            return "out".to_string();
+        }
+        if b_hit {
             return "in".to_string();
         }
         warns.push(format!(
@@ -298,8 +309,16 @@ fn build_from_flat(
             tax.fmt_plain()
         ));
     }
+    // 红冲（贷项）发票金额为负，会计上完全合法。但 finbook 的发票入账、
+    // 认证抵扣、报表汇总都按正数建模，硬塞进去会把销项/进项合计算错。
+    // 所以**明确拒绝并说明原因**，而不是让它静默变成正数（那才是真正的灾难）。
     if amount_tax.is_negative() || amount.is_negative() || tax.is_negative() {
-        return Err(FinError::msg("识别出负金额，票面异常，请手工录入核对"));
+        return Err(FinError::msg(format!(
+            "这是红冲（负数）发票：金额 {} / 税额 {} / 价税合计 {}。本系统暂不支持红冲票直接入账，请手工开一张红字凭证冲销",
+            amount.fmt_plain(),
+            tax.fmt_plain(),
+            amount_tax.fmt_plain()
+        )));
     }
 
     let kind = decide_kind(flat, company, &mut warns);
@@ -314,6 +333,26 @@ fn build_from_flat(
         warns.push("未识别到销售方名称，请补齐（影响往来核对）".to_string());
     }
     let item_summary = pick(flat, K_ITEM).unwrap_or("").to_string();
+
+    // 结构化通道也**不该无脑报「无需复核」**。原实现把 confidence 硬写成 "1"、
+    // needs_review 恒 false —— 于是「销售方没认出来」「品名没认出来」这类明明缺
+    // 关键字段的票，界面上照样显示「置信度 100%，无需复核」，人就直接点了保存。
+    // 这里按命中率算：5 个核心字段（号码/日期/价税合计/销售方/品名）命中几个算几分。
+    // 号码缺了上面已经 return Err，所以实际只在 4 个字段上浮动。
+    let core_hits = [
+        !date.is_empty(),
+        !amount_tax.is_zero(),
+        !seller.is_empty(),
+        !item_summary.is_empty(),
+    ]
+    .iter()
+    .filter(|h| **h)
+    .count();
+    // 4 个核心字段全中就 1.0；缺一个 0.75，缺两个 0.5。
+    let confidence = core_hits as f64 / 4.0;
+    // 缺交易对手或品名 → 往来核对与存货归集都做不了，必须人工看一眼。
+    let needs_review = seller.is_empty() || item_summary.is_empty() || confidence < 0.75;
+    let conf_str = format!("{confidence:.2}");
 
     let inv = Invoice {
         id: 0,
@@ -339,8 +378,8 @@ fn build_from_flat(
             channel: channel.to_string(),
             raw_text: truncate_chars(raw_text, RAW_TEXT_LIMIT),
             engine: engine.to_string(),
-            confidence: "1".to_string(),
-            needs_review: false,
+            confidence: conf_str.clone(),
+            needs_review,
             buyer_tax_no: pick(flat, K_BUYER_TAX).unwrap_or("").to_string(),
             seller_tax_no: pick(flat, K_SELLER_TAX).unwrap_or("").to_string(),
             item_summary,
@@ -351,8 +390,8 @@ fn build_from_flat(
         invoice: inv,
         channel: channel.to_string(),
         engine: engine.to_string(),
-        confidence: "1".to_string(),
-        needs_review: false,
+        confidence: conf_str,
+        needs_review,
         warnings: warns,
     })
 }
@@ -383,40 +422,85 @@ fn flat_from_text(text: &str) -> Vec<(String, String)> {
             r"(?:开票日期|开具日期|Date)[:：\s]*([0-9]{4}\s*[年/\-\.]\s*[0-9]{1,2}\s*[月/\-\.]\s*[0-9]{1,2})",
         ),
         (
+            // 负号必须在捕获组里：红冲（贷项）发票的金额是负数，
+            // 若正则只认 [0-9]，「-1130.00」会被抓成 1130.00 —— 一张红冲票
+            // 静默变成正数票入账，比识别失败危险得多。前缀字符类也要排除 '-'，
+            // 否则贪婪的 {0,8} 会把负号先吃掉，组里只剩绝对值。
             "价税合计",
-            r"(?:价税合计|含税金额|合计金额|小写|Total)[^0-9¥￥]{0,8}[¥￥]?\s*([0-9][0-9,]*\.?[0-9]{0,2})",
+            r"(?:价税合计|含税金额|合计金额|小写|Total)[^0-9¥￥\-]{0,8}[¥￥]?\s*(-?[0-9][0-9,]*\.?[0-9]{0,2})",
         ),
         (
             "税额",
-            r"(?:税额|税金|Tax\s*Amount)[:：\s]*[¥￥]?\s*([0-9][0-9,]*\.?[0-9]{0,2})",
+            r"(?:税额|税金|Tax\s*Amount)[:：\s]*[¥￥]?\s*(-?[0-9][0-9,]*\.?[0-9]{0,2})",
         ),
         (
             "不含税金额",
-            r"(?:不含税金额|金额|Amount)[:：\s]*[¥￥]?\s*([0-9][0-9,]*\.?[0-9]{0,2})",
+            r"(?:不含税金额|金额|Amount)[:：\s]*[¥￥]?\s*(-?[0-9][0-9,]*\.?[0-9]{0,2})",
         ),
         (
+            // 数电票（全电发票）常见两种写法：
+            //   ① 一行到底「销售方名称：宁波样例制造有限公司」
+            //   ② 先一个块标题「销售方信息」，下一行才是「名称：宁波样例制造有限公司」
+            // 旧正则把 ② 的块标题当成了值，识别出「信息」两个字 —— 比识别不出更糟：
+            // 它是个非空字符串，能骗过「销售方为空」的检查，于是一路带着错数据往下走。
             "销售方名称",
-            r"(?:销售方名称|销方名称|销售方)[:：\s]*([\u4e00-\u9fa5A-Za-z0-9（）()·]{2,40})",
+            r"(?:销售方信息[\s\S]{0,120}?名称|销售方名称|销方名称|销售方)[:：\s]*([\u4e00-\u9fa5A-Za-z0-9（）()·]{2,40})",
         ),
         (
             "购买方名称",
-            r"(?:购买方名称|购方名称|购买方)[:：\s]*([\u4e00-\u9fa5A-Za-z0-9（）()·]{2,40})",
+            r"(?:购买方信息[\s\S]{0,120}?名称|购买方名称|购方名称|购买方)[:：\s]*([\u4e00-\u9fa5A-Za-z0-9（）()·]{2,40})",
         ),
         (
             "货物名称",
             r"(?:货物或应税劳务、服务名称|货物名称|项目名称|品名)[:：\s]*([^\n\r]{1,60})",
         ),
+        (
+            // 纳税人识别号（税号）在文本版式里只在「统一社会信用代码/纳税人识别号：」
+            // 后面出现，而且购销两方各有一个、写法完全一样 —— 必须靠前后文区分：
+            // 从「销售方信息」往后 200 字内出现的第一个才归销售方。
+            "销售方税号",
+            r"销售方信息[\s\S]{0,200}?(?:统一社会信用代码/纳税人识别号|纳税人识别号|税号)[:：\s]*([0-9A-Z]{15,20})",
+        ),
+        (
+            "购买方税号",
+            r"购买方信息[\s\S]{0,200}?(?:统一社会信用代码/纳税人识别号|纳税人识别号|税号)[:：\s]*([0-9A-Z]{15,20})",
+        ),
+        (
+            // 税率栏：老票写「税率：13%」或「税率 0.13」，数电票常在合计行尾写「13%」。
+            // 库里 tax_rate 既存小数也存百分数（taxdecl.rs 两头都认），这里只去空格与 %。
+            "税率",
+            r"(?:税率|征收率|Tax\s*Rate)[:：\s]*([0-9]{1,2}(?:\.[0-9]{1,4})?\s*%?)",
+        ),
+        (
+            // 数电票的合计栏是「合 计 ¥10000.00 ¥1300.00」（金额在前、税额在后），
+            // 而且「合计」两个字中间常带空格。抓两个数分别当不含税额与税额。
+            "合计两列",
+            r"合\s*计\s*[¥￥]?\s*(-?[0-9][0-9,]*\.?[0-9]{0,2})\s+[¥￥]?\s*(-?[0-9][0-9,]*\.?[0-9]{0,2})",
+        ),
     ];
     let mut out: Vec<(String, String)> = Vec::new();
     for (key, pat) in specs {
-        if let Ok(re) = Regex::new(pat) {
-            if let Some(cap) = re.captures(text) {
-                if let Some(m) = cap.get(1) {
-                    let v = m.as_str().trim().to_string();
-                    if !v.is_empty() {
-                        out.push((key.to_string(), v));
-                    }
-                }
+        let Ok(re) = Regex::new(pat) else { continue };
+        let Some(cap) = re.captures(text) else {
+            continue;
+        };
+        // 「合计两列」是唯一一条带两个捕获组的规则（金额、税额在同一行）。
+        // 其它规则都只有一个值，取组 1。
+        if *key == "合计两列" {
+            let a = cap.get(1).map(|m| m.as_str().trim().to_string());
+            let b = cap.get(2).map(|m| m.as_str().trim().to_string());
+            if let Some(a) = a.filter(|v| !v.is_empty()) {
+                out.push(("不含税金额".to_string(), a));
+            }
+            if let Some(b) = b.filter(|v| !v.is_empty()) {
+                out.push(("税额".to_string(), b));
+            }
+            continue;
+        }
+        if let Some(m) = cap.get(1) {
+            let v = m.as_str().trim().to_string();
+            if !v.is_empty() {
+                out.push((key.to_string(), v));
             }
         }
     }
@@ -547,6 +631,200 @@ fn pdf_text_layer(raw: &[u8]) -> Result<String, FinError> {
         ));
     }
     Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// OFD（GB/T 33190—2016）
+// ---------------------------------------------------------------------------
+
+/// 从 OFD 版式文档里抽出文字。抽不出（或只有零星几个字）→ 明确报错。
+///
+/// 为什么按「页 → 图层 → 对象」逐层取文字，而不是渲染成图片再 OCR：
+/// OFD 本身就是 ZIP + XML，文字是**结构化存在**的（`TextObject/TextCode` 的
+/// `$text`），直接读出来是 OCR 之后的理想终点；渲染成位图再识别等于把确定信息
+/// 主动降级成概率猜测，还多背一条渲染管线。
+///
+/// 文字对象的叠放顺序不等于阅读顺序：发票上「销售方名称」与它的值是两个独立的
+/// 文字对象，中间可能隔着别的东西。所以每行文字对象单独成行输出，再由既有的
+/// 正则/字段抽取按「键 + 值」的邻接关系去配对 —— 这与 PDF 文本层的处理方式一致。
+pub fn ofd_text_layer(raw: &[u8]) -> Result<String, FinError> {
+    let mut reader = ofd_core::OfdReader::new(
+        ofd_core::OfdPackage::new(Cursor::new(raw.to_vec()))
+            .map_err(|e| FinError::msg(format!("OFD 容器解析失败（不是合法的 OFD/ZIP）：{e}")))?,
+    )
+    .map_err(|e| FinError::msg(format!("OFD 主入口 OFD.xml 解析失败：{e}")))?;
+
+    // DocBody 可能有多个（一份 OFD 里可以塞多个版式文档），全都要看。
+    // 不取 `doc_bodies[0]` 就返回 —— 有的开票软件把正文放在第二个 DocBody 里。
+    let bodies = reader.ofd().doc_bodies.clone();
+    if bodies.is_empty() {
+        return Err(FinError::msg(
+            "OFD 中没有 DocBody（文档主体），文件可能已损坏",
+        ));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for body in &bodies {
+        // DocRoot 缺失的 DocBody 是空的（规范里 DocRoot 可选），跳过而不是报错。
+        if body.doc_root.is_none() {
+            continue;
+        }
+        let doc = reader
+            .load_document(body)
+            .map_err(|e| FinError::msg(format!("OFD 版式文档 Document.xml 解析失败：{e}")))?;
+        // 模板页是**文档级**的（页眉页脚、票面固定栏目标题），一份文档里只该取一次，
+        // 否则每页都重复一遍。注意不能只看 `page.templates`：那是页面 Content 里
+        // `<ofd:Template>` 的引用列表，很多开票软件根本不写这段，模板页照样存在。
+        for tpl in doc.template_pages() {
+            if let Ok(tp) = reader.load_template(&doc, tpl) {
+                if let Some(content) = &tp.content {
+                    for layer in &content.layers {
+                        collect_text(&layer.objects, &mut lines);
+                    }
+                }
+            }
+        }
+        for page_ref in doc.pages() {
+            let page = reader
+                .load_page(&doc, page_ref)
+                .map_err(|e| FinError::msg(format!("OFD 页面内容解析失败：{e}")))?;
+            if let Some(content) = &page.content {
+                for layer in &content.layers {
+                    collect_text(&layer.objects, &mut lines);
+                }
+            }
+        }
+    }
+
+    let text = lines.join("\n");
+    if text.trim().chars().count() < 10 {
+        return Err(FinError::msg(
+            "该 OFD 里没有可提取的文字（可能是纯图片版式或扫描件），请提供电子发票原文件或改用图片识别",
+        ));
+    }
+    Ok(text)
+}
+
+/// 递归收集页块里的文字，按**版面位置**重排后再输出。
+///
+/// 为什么不能按 XML 出现顺序输出：很多开票软件把所有文字塞进一个 TextObject，
+/// 每个 TextCode 带自己的 X/Y。XML 里的书写顺序与阅读顺序无关，直接拼就会
+/// 出现「销售方名称：宁波样例制造有限公司价税合计（小写）」这种跨字段串行 ——
+/// 值把下一行的键一起吞进正则的字符类里。
+///
+/// 排法：先按 Y 分行（同一行 = Y 相差不到半个字高），行内按 X 从左到右，
+/// 行间从上到下。这正是人读票面的顺序，也是 PDF 文本层的天然输出顺序。
+fn collect_text(blocks: &[ofd_core::PageBlock], out: &mut Vec<String>) {
+    // (y, x, 该对象内各 TextCode 按 x 拼好的文字)
+    let mut frags: Vec<(f64, f64, String)> = Vec::new();
+    collect_frags(blocks, 0.0, 0.0, &mut frags);
+    let mut rows = group_into_rows(frags);
+    out.append(&mut rows);
+}
+
+/// 递归把文字对象摊成「(绝对 y, 绝对 x, 文字)」片段。
+///
+/// `ox` / `oy` 是父级容器的偏移（`PageBlockGroup` 与 `CompositeObject` 的
+/// Boundary 原点）。OFD 里子对象的坐标是相对父容器的，不累加就会把嵌套文字的
+/// 位置全算成 0，行分组全乱。
+fn collect_frags(
+    blocks: &[ofd_core::PageBlock],
+    ox: f64,
+    oy: f64,
+    out: &mut Vec<(f64, f64, String)>,
+) {
+    for b in blocks {
+        match b {
+            ofd_core::PageBlock::Text(t) => {
+                // 对象自身的 Boundary 与 TextCode 的 X/Y 都是相对父容器的。
+                let bx = ox + t.boundary.x;
+                let by = oy + t.boundary.y;
+                // 一个 TextObject 里可能有多个 TextCode：多数情况是同一行的分段，
+                // 少数生成器会塞多行。先按 Y 分行，再每行按 X 拼 —— 两种情况都对。
+                let mut codes: Vec<(f64, f64, String)> = t
+                    .text_codes
+                    .iter()
+                    .filter_map(|c| {
+                        let s = c.text.as_deref()?.trim();
+                        if s.is_empty() {
+                            return None;
+                        }
+                        // TextCode 的 X/Y 缺省时退回对象原点（很多生成器不写）。
+                        Some((c.x.unwrap_or(0.0), c.y.unwrap_or(0.0), s.to_string()))
+                    })
+                    .collect();
+                if codes.is_empty() {
+                    continue;
+                }
+                codes.sort_by(|a, b| {
+                    a.1.partial_cmp(&b.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                // 对象内部也按 2mm 分行；每行片段单独输出，交给上层统一排序。
+                const INNER_ROW_TOL: f64 = 2.0;
+                let mut start = 0usize;
+                while start < codes.len() {
+                    let row_y = codes[start].1;
+                    let mut end = start + 1;
+                    while end < codes.len() && (codes[end].1 - row_y).abs() <= INNER_ROW_TOL {
+                        end += 1;
+                    }
+                    let mut row: Vec<&(f64, f64, String)> = codes[start..end].iter().collect();
+                    row.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let joined: String = row.iter().map(|(_, _, s)| s.as_str()).collect();
+                    if !joined.trim().is_empty() {
+                        out.push((by + row_y, bx + row[0].0, joined));
+                    }
+                    start = end;
+                }
+            }
+            ofd_core::PageBlock::Block(group) => {
+                // PageBlockGroup 没有 Boundary（只有 id + objects），不累加偏移。
+                collect_frags(&group.objects, ox, oy, out);
+            }
+            // 图形 / 图像 / 复合对象里没有可读文字，忽略。
+            _ => {}
+        }
+    }
+}
+
+/// 把片段按 Y 分行、行内按 X 排序，最后把每行片段用空格连起来。
+///
+/// 行内用**空格**连接而不是直接拼接：同一行上的「销售方名称：」与「宁波样例」
+/// 是两个独立文字对象时应成一句可读文字；而同一个对象内部的分段已经在
+/// [`collect_frags`] 里无分隔拼接过了。
+fn group_into_rows(mut frags: Vec<(f64, f64, String)>) -> Vec<String> {
+    if frags.is_empty() {
+        return Vec::new();
+    }
+    frags.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    // 同一行的判定阈值：2mm。字号通常 2.5~4mm，2mm 以内视为同一行。
+    const ROW_TOL: f64 = 2.0;
+    let mut rows: Vec<Vec<(f64, String)>> = Vec::new();
+    let mut cur_y = frags[0].0;
+    for (y, x, s) in frags {
+        if (y - cur_y).abs() > ROW_TOL || rows.is_empty() {
+            rows.push(Vec::new());
+            cur_y = y;
+        }
+        rows.last_mut().unwrap().push((x, s));
+    }
+    rows.into_iter()
+        .map(|mut cells| {
+            cells.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            cells
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.trim().is_empty())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -753,6 +1031,16 @@ pub fn parse(filename: &str, raw: &[u8], company: &str) -> Result<ParsedInvoice,
             }
             build_from_flat(&flat, company, "pdf", "pdf", &text)
         }
+        "ofd" => {
+            let text = ofd_text_layer(raw)?;
+            let flat = flat_from_text(&text);
+            if flat.is_empty() {
+                return Err(FinError::msg(
+                    "OFD 有文字层但未匹配到发票字段，可能是非发票 OFD，请手工录入",
+                ));
+            }
+            build_from_flat(&flat, company, "ofd", "ofd", &text)
+        }
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" => {
             parse_image(raw, company)
         }
@@ -779,6 +1067,7 @@ pub fn is_supported(filename: &str) -> bool {
         "xml"
             | "json"
             | "pdf"
+            | "ofd"
             | "png"
             | "jpg"
             | "jpeg"
@@ -915,6 +1204,362 @@ mod tests {
         assert!(is_supported("a.pdf"));
         assert!(is_supported("a.XML"));
         assert!(is_supported("a.png"));
+        assert!(is_supported("a.ofd"));
+        assert!(is_supported("发票.OFD"));
         assert!(!is_supported("a.docx"));
+    }
+
+    // ---- OFD 通道 ----
+
+    /// 造一个最小 OFD 包（ZIP + 固定命名的 XML）。
+    fn build_ofd(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, content) in files {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        buf
+    }
+
+    const OFD_HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0" DocType="OFD">
+  <ofd:DocBody>
+    <ofd:DocInfo><ofd:DocID>t1</ofd:DocID></ofd:DocInfo>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#;
+
+    const OFD_DOC: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:MaxUnitID>500</ofd:MaxUnitID>
+    <ofd:PageArea><ofd:PhysicalBox>0 0 210 140</ofd:PhysicalBox></ofd:PageArea>
+  </ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>"#;
+
+    /// 把若干 (x, y, 文字) 变成一页并打成 OFD。
+    fn ofd_with(items: &[(f64, f64, &str)]) -> Vec<u8> {
+        let objs: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (x, y, t))| {
+                format!(
+                    r#"      <ofd:TextObject ID="{}" Boundary="{} {} 80 6"><ofd:TextCode X="0" Y="0">{}</ofd:TextCode></ofd:TextObject>"#,
+                    100 + i,
+                    x,
+                    y,
+                    t
+                )
+            })
+            .collect();
+        let page = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="100" Type="Body">
+{}
+  </ofd:Layer></ofd:Content>
+</ofd:Page>"#,
+            objs.join("\n")
+        );
+        build_ofd(&[
+            ("OFD.xml", OFD_HEAD),
+            ("Doc_0/Document.xml", OFD_DOC),
+            ("Doc_0/Pages/Page_0/Content.xml", &page),
+        ])
+    }
+
+    #[test]
+    fn ofd_invoice_is_parsed() {
+        let data = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000123456789"),
+            (10.0, 20.0, "开票日期：2026年11月20日"),
+            (10.0, 30.0, "销售方名称：宁波样例制造有限公司"),
+            (10.0, 40.0, "价税合计（小写）：11300.00"),
+            (10.0, 50.0, "税额：1300.00"),
+            (10.0, 60.0, "金额：10000.00"),
+        ]);
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert_eq!(p.channel, "ofd");
+        assert_eq!(p.invoice.number, "24312000000123456789");
+        assert_eq!(p.invoice.date, "2026-11-20");
+        assert_eq!(p.invoice.seller, "宁波样例制造有限公司");
+        assert_eq!(p.invoice.amount_tax.fmt_plain(), "11300.00");
+        assert_eq!(p.invoice.amount.fmt_plain(), "10000.00");
+        assert_eq!(p.invoice.tax.fmt_plain(), "1300.00");
+    }
+
+    /// 数电票那种「块标题 + 名称：」的版式。**这条守的是「销售方=信息」那个 bug**：
+    /// 旧正则会从「销售方信息」直接抓到「信息」两个字，非空、能骗过所有校验。
+    #[test]
+    fn ofd_shudian_layout_does_not_grab_the_block_title() {
+        // 行距按真实票面留够（同一列相邻行 ≥ 6mm），否则会被行分组并成一行。
+        let data = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000123456789"),
+            (110.0, 10.0, "开票日期：2026年11月20日"),
+            (10.0, 20.0, "购买方信息"),
+            (14.0, 26.0, "名称：杭州示例科技有限公司"),
+            (
+                14.0,
+                32.0,
+                "统一社会信用代码/纳税人识别号：91330100MA2XXXXX1A",
+            ),
+            (10.0, 42.0, "销售方信息"),
+            (14.0, 48.0, "名称：宁波样例制造有限公司"),
+            (
+                14.0,
+                54.0,
+                "统一社会信用代码/纳税人识别号：91330200MA2YYYYY2B",
+            ),
+            (10.0, 70.0, "项目名称：加工费"),
+            (10.0, 84.0, "合 计 ¥10000.00 ¥1300.00"),
+            (
+                10.0,
+                92.0,
+                "价税合计（大写）壹万壹仟叁佰元整（小写）¥11300.00",
+            ),
+        ]);
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert_eq!(p.invoice.seller, "宁波样例制造有限公司", "不能抓成「信息」");
+        assert_eq!(p.invoice.buyer, "杭州示例科技有限公司");
+        assert_eq!(p.invoice.parse.seller_tax_no, "91330200MA2YYYYY2B");
+        assert_eq!(p.invoice.parse.buyer_tax_no, "91330100MA2XXXXX1A");
+        assert_eq!(p.invoice.amount.fmt_plain(), "10000.00");
+        assert_eq!(p.invoice.tax.fmt_plain(), "1300.00");
+        assert_eq!(p.invoice.amount_tax.fmt_plain(), "11300.00");
+        assert_eq!(p.invoice.parse.item_summary, "加工费");
+    }
+
+    /// 按版面位置重排。守两件事：
+    /// ① 一个 TextObject 内的多个 TextCode 按 Y/X 排序；
+    /// ② 多个 TextObject 在 XML 里顺序打乱时，仍按页面位置输出。
+    /// 没有 ② 时，「销售方名称」会把下一行的「价税合计（小写）」吞进自己的值里
+    /// —— 因为正则的字符类允许中文，一行串成「…有限公司价税合计（小写）」也能匹配。
+    #[test]
+    fn ofd_text_codes_are_reordered_by_position() {
+        // 四个独立 TextObject，XML 里**故意从下往上写**（很多生成器按绘制顺序写，
+        // 而绘制顺序可能与阅读顺序无关）。
+        let page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="100" Type="Body">
+      <ofd:TextObject ID="104" Boundary="10 70 80 6" ><ofd:TextCode X="0" Y="0">价税合计（小写）：5650.00</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="103" Boundary="10 50 80 6" ><ofd:TextCode X="0" Y="0">发票号码：24312000000987654321</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="102" Boundary="10 30 80 6" ><ofd:TextCode X="0" Y="0">开票日期：2026年11月21日</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="101" Boundary="10 10 80 6" ><ofd:TextCode X="0" Y="0">销售方名称：宁波样例制造有限公司</ofd:TextCode></ofd:TextObject>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>"#;
+        let data = build_ofd(&[
+            ("OFD.xml", OFD_HEAD),
+            ("Doc_0/Document.xml", OFD_DOC),
+            ("Doc_0/Pages/Page_0/Content.xml", page),
+        ]);
+        let text = ofd_text_layer(&data).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "应是四行: {text}");
+        assert!(
+            lines[0].starts_with("销售方名称"),
+            "第一行应是销售方: {text}"
+        );
+        assert!(
+            lines[1].starts_with("开票日期"),
+            "第二行应是开票日期: {text}"
+        );
+        assert!(
+            lines[2].starts_with("发票号码"),
+            "第三行应是发票号码: {text}"
+        );
+        assert!(
+            lines[3].starts_with("价税合计"),
+            "第四行应是价税合计: {text}"
+        );
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert_eq!(p.invoice.seller, "宁波样例制造有限公司");
+        assert_eq!(p.invoice.number, "24312000000987654321");
+        assert_eq!(p.invoice.amount_tax.fmt_plain(), "5650.00");
+    }
+
+    /// 同一个 TextObject 里 TextCode 顺序打乱时也要按 Y 排。
+    #[test]
+    fn ofd_text_codes_in_one_object_are_sorted_by_y() {
+        let page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="100" Type="Body">
+      <ofd:TextObject ID="101" Boundary="10 10 80 60">
+        <ofd:TextCode X="0" Y="40">价税合计（小写）：5650.00</ofd:TextCode>
+        <ofd:TextCode X="0" Y="0">销售方名称：宁波样例制造有限公司</ofd:TextCode>
+        <ofd:TextCode X="0" Y="20">发票号码：24312000000987654321</ofd:TextCode>
+      </ofd:TextObject>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>"#;
+        let data = build_ofd(&[
+            ("OFD.xml", OFD_HEAD),
+            ("Doc_0/Document.xml", OFD_DOC),
+            ("Doc_0/Pages/Page_0/Content.xml", page),
+        ]);
+        let text = ofd_text_layer(&data).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("销售方名称"), "{text}");
+        assert!(lines[1].starts_with("发票号码"), "{text}");
+        assert!(lines[2].starts_with("价税合计"), "{text}");
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert_eq!(p.invoice.seller, "宁波样例制造有限公司");
+    }
+
+    /// 纯图片版式的 OFD（只有线条，没有文字对象）必须明确报错，
+    /// 而不是返回一个号码为空、金额为零的「成功」结果。
+    #[test]
+    fn ofd_without_text_layer_is_rejected() {
+        let page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="100" Type="Body">
+      <ofd:PathObject ID="102" Boundary="10 10 190 120" LineWidth="1">
+        <ofd:AbbreviatedData>M 0 0 L 190 0 L 190 120 L 0 120 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>"#;
+        let data = build_ofd(&[
+            ("OFD.xml", OFD_HEAD),
+            ("Doc_0/Document.xml", OFD_DOC),
+            ("Doc_0/Pages/Page_0/Content.xml", page),
+        ]);
+        let err = parse("a.ofd", &data, "").unwrap_err();
+        assert!(format!("{err}").contains("没有可提取的文字"), "{err}");
+    }
+
+    /// 不是 ZIP 的东西必须以「容器解析失败」报出来，不能 panic。
+    #[test]
+    fn ofd_garbage_is_rejected_not_panicked() {
+        let err = parse("a.ofd", b"this is not a zip", "").unwrap_err();
+        assert!(format!("{err}").contains("OFD 容器解析失败"), "{err}");
+    }
+
+    /// 红冲（负数）票必须**明确拒绝并说清原因**，绝不能把负号吃掉当成正数票。
+    ///
+    /// 守的是「价税合计正则只认 [0-9]」那个 bug：`-1130.00` 会被抓成 `1130.00`，
+    /// 于是一张冲销票变成一张正常销售票入账，销项税凭空多一笔 —— 而且系统里
+    /// 看不出任何异常（金额正、字段全、置信度满分）。
+    #[test]
+    fn ofd_negative_invoice_is_refused_not_flipped() {
+        let data = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000111000111"),
+            (10.0, 20.0, "开票日期：2026年12月04日"),
+            (10.0, 30.0, "销售方名称：宁波样例制造有限公司"),
+            (10.0, 40.0, "项目名称：加工费（红冲）"),
+            (10.0, 54.0, "合 计 ￥-1000.00 ￥-130.00"),
+            (10.0, 66.0, "价税合计（小写）：-1130.00"),
+        ]);
+        let err = parse("a.ofd", &data, "").unwrap_err().to_string();
+        assert!(err.contains("红冲"), "{err}");
+        assert!(err.contains("-1130.00"), "要报出识别到的负数金额: {err}");
+    }
+
+    /// 税率栏要能认出来（老票「税率：13%」、数电票行尾「13%」）。
+    #[test]
+    fn ofd_tax_rate_is_extracted() {
+        let data = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000333000333"),
+            (10.0, 20.0, "开票日期：2026年12月06日"),
+            (10.0, 30.0, "销售方名称：宁波样例制造有限公司"),
+            (10.0, 40.0, "项目名称：加工费"),
+            (10.0, 48.0, "税率：13%"),
+            (10.0, 60.0, "合 计 ￥1000.00 ￥130.00"),
+            (10.0, 72.0, "价税合计（小写）￥1130.00"),
+        ]);
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert_eq!(p.invoice.tax_rate, "13", "百分号要去掉但数值保留");
+    }
+
+    /// 模板页里的文字（票面固定栏目标题、页眉）要取到，且只取一次。
+    ///
+    /// 守的是「只看 page.templates 引用列表」那个 bug：很多开票软件不写页面里的
+    /// `<ofd:Template>` 引用，模板页却真实存在 —— 只按引用找就永远读不到，
+    /// 而票面上的「增值税专用发票」这种字样恰好能帮助判断票种。
+    #[test]
+    fn ofd_template_page_text_is_collected_once() {
+        let tpl = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016"><ofd:Content><ofd:Layer ID="200" Type="Body">
+      <ofd:TextObject ID="900" Boundary="10 5 150 6"><ofd:TextCode X="0" Y="0">浙江增值税专用发票</ofd:TextCode></ofd:TextObject>
+  </ofd:Layer></ofd:Content></ofd:Page>"#;
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016"><ofd:Content><ofd:Layer ID="100" Type="Body">
+      <ofd:TextObject ID="101" Boundary="10 20 150 6"><ofd:TextCode X="0" Y="0">发票号码：24312000000444000555</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="102" Boundary="10 30 150 6"><ofd:TextCode X="0" Y="0">开票日期：2026年11月30日</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="103" Boundary="10 40 150 6"><ofd:TextCode X="0" Y="0">销售方名称：宁波样例制造有限公司</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="104" Boundary="10 50 150 6"><ofd:TextCode X="0" Y="0">项目名称：加工费</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="105" Boundary="10 60 150 6"><ofd:TextCode X="0" Y="0">合 计 ￥1000.00 ￥130.00</ofd:TextCode></ofd:TextObject>
+      <ofd:TextObject ID="106" Boundary="10 70 150 6"><ofd:TextCode X="0" Y="0">价税合计（小写）￥1130.00</ofd:TextCode></ofd:TextObject>
+  </ofd:Layer></ofd:Content></ofd:Page>"#;
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016"><ofd:CommonData><ofd:MaxUnitID>900</ofd:MaxUnitID>
+  <ofd:PageArea><ofd:PhysicalBox>0 0 210 140</ofd:PhysicalBox></ofd:PageArea>
+  <ofd:TemplatePage ID="50" Name="票面模板" BaseLoc="Pages/Tpl_0/Content.xml"/>
+</ofd:CommonData><ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages></ofd:Document>"#;
+        let data = build_ofd(&[
+            ("OFD.xml", OFD_HEAD),
+            ("Doc_0/Document.xml", doc),
+            ("Doc_0/Pages/Page_0/Content.xml", body),
+            ("Doc_0/Pages/Tpl_0/Content.xml", tpl),
+        ]);
+        let text = ofd_text_layer(&data).unwrap();
+        assert_eq!(
+            text.matches("浙江增值税专用发票").count(),
+            1,
+            "模板文字应只出现一次: {text}"
+        );
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert_eq!(p.invoice.number, "24312000000444000555");
+    }
+
+    /// 购销双方都是本企业时要提醒（内部/关联方票据），不能默默当成销项票。
+    #[test]
+    fn ofd_both_sides_are_company_warns() {
+        let data = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000888000999"),
+            (10.0, 20.0, "开票日期：2026年12月03日"),
+            (10.0, 30.0, "购买方名称：本公司"),
+            (10.0, 40.0, "销售方名称：本公司"),
+            (10.0, 50.0, "项目名称：加工费"),
+            (10.0, 64.0, "合 计 ￥100.00 ￥13.00"),
+            (10.0, 76.0, "价税合计（小写）￥113.00"),
+        ]);
+        let p = parse("a.ofd", &data, "本公司").unwrap();
+        assert!(
+            p.warnings.iter().any(|w| w.contains("购销双方都是本企业")),
+            "应提醒关联方票据: {:?}",
+            p.warnings
+        );
+    }
+
+    /// 置信度必须反映实际命中情况。守的是「全 0 金额还报 100% 置信」那个 bug。
+    #[test]
+    fn ofd_missing_fields_lower_confidence() {
+        // 只有号码和日期，销售方/品名/金额全缺
+        let data = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000123456789"),
+            (10.0, 20.0, "开票日期：2026年11月20日"),
+            (10.0, 30.0, "价税合计（小写）：113.00"),
+        ]);
+        let p = parse("a.ofd", &data, "").unwrap();
+        assert!(p.needs_review, "缺销售方与品名必须要求复核");
+        assert_ne!(p.confidence, "1.00", "缺字段不能报满分");
+
+        // 全都在 → 满分且不要求复核
+        let full = ofd_with(&[
+            (10.0, 10.0, "发票号码：24312000000123456789"),
+            (10.0, 20.0, "开票日期：2026年11月20日"),
+            (10.0, 30.0, "销售方名称：宁波样例制造有限公司"),
+            (10.0, 40.0, "项目名称：加工费"),
+            (10.0, 50.0, "价税合计（小写）：113.00"),
+        ]);
+        let pf = parse("a.ofd", &full, "").unwrap();
+        assert_eq!(pf.confidence, "1.00");
+        assert!(!pf.needs_review);
     }
 }

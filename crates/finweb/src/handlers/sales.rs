@@ -157,7 +157,7 @@ pub(super) async fn invoice_parse(
     }
     if !findb::invoice_import::is_supported(&filename) {
         return Err(AppError::bad_request(
-            "不支持的文件类型：请上传 PDF / XML / JSON / 图片（png/jpg/bmp/gif）或文本文件",
+            "不支持的文件类型：请上传 PDF / OFD / XML / JSON / 图片（png/jpg/bmp/gif）或文本文件",
         ));
     }
 

@@ -23,8 +23,8 @@ pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
 
 /// 允许的文件扩展名白名单
 pub const ALLOWED_EXTENSIONS: &[&str] = &[
-    "pdf", "jpg", "jpeg", "png", "gif", "bmp", "tiff", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
-    "txt", "csv", "zip", "rar", "7z", "xml", "json", "html", "htm",
+    "pdf", "ofd", "jpg", "jpeg", "png", "gif", "bmp", "tiff", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "txt", "csv", "zip", "rar", "7z", "xml", "json", "html", "htm",
 ];
 
 /// 附件目录名（位于账套文件同级）

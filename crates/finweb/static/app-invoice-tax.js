@@ -673,7 +673,7 @@ function openInvoiceImport(main) {
   const mask = modal(`
     <h3>导入发票</h3>
     <div class="muted" style="margin-bottom:10px;line-height:1.6">
-      支持 PDF（电子发票原件）、XML / JSON（税务导出）、图片（二维码，png/jpg/bmp/gif）与文本文件。<br />
+      支持 PDF（电子发票原件）、OFD（国标版式电子发票）、XML / JSON（税务导出）、图片（二维码，png/jpg/bmp/gif）与文本文件。<br />
       解析在本地完成，不会上传到任何第三方。识别结果只是草稿，需你确认后才会保存。
     </div>
     <div class="field"><label>选择文件</label><input type="file" id="inv-file" /></div>

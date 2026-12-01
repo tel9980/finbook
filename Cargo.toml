@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/fincore", "crates/findb", "crates/finui", "crates/finbook", "crates/finweb"]
 
 [workspace.package]
-version = "1.8.136"
+version = "1.8.137"
 edition = "2021"
 license = "MIT"
 authors = ["FinBook"]
@@ -50,6 +50,13 @@ rqrr = { version = "0.11", default-features = false }
 # image：只开增值税电子发票实际会遇到的四种位图（PNG / JPEG / BMP / GIF），
 # 不开 avif/webp/exr 等重格式，避免把一个多 MB 的解码器链拖进 12MB 的单文件 exe。
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
+# ofd-core：OFD（GB/T 33190—2016）版式文档解析。数电发票的另一个主流交付格式就是
+# .ofd（本质是 ZIP + XML，和 PDF 完全不是一回事），没有它客户发来的 OFD 电子发票
+# 根本打不开。只做**读**（解析 + 抽文本），不用它的渲染器 —— 我们把文字节点取出来
+# 交给既有正则/字段抽取，比渲染成图片再 OCR 稳得多，也不必为渲染链多开小半个包。
+# 它自带 zip / quick-xml / image 等传递依赖，版本可能与仓库既有版本并存，
+# deny.toml 的 multiple-versions 是 warn，可接受。
+ofd-core = "0.3"
 
 # 开放 API 密钥哈希：快哈希（sha2）而非 argon2。
 # 密钥是 32 字节随机熵，没有低熵口令可「猜」；慢哈希的存在意义是拖慢暴力破解，
