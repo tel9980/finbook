@@ -2050,8 +2050,8 @@ const MUT = [
     // 口径不由规格档决定：又变成「先自己选按件还是按米」，短件长料混着报时必选错
     name: "84 口径不由规格档决定（还得人先选）",
     file: "crates/findb/src/processfee.rs",
-    from: "    if unit.is_empty() {\n        let dims = dims_opt.as_ref().ok_or_else(|| {",
-    to: "    if false {\n        let dims = dims_opt.as_ref().ok_or_else(|| {",
+    from: "    if unit.is_empty() {\n        let dims = geom_opt.as_ref().map(|(g, _)| geom_dims(g)).ok_or_else(|| {",
+    to: "    if false {\n        let dims = geom_opt.as_ref().map(|(g, _)| geom_dims(g)).ok_or_else(|| {",
     cmd: ["test", "-p", "findb", "--lib", "processfee::tests::按规格分档_短件按件长料按米"],
   },
 
@@ -3231,6 +3231,48 @@ const MUT = [
     from: "    if got != scripts {\n        return None;\n    }",
     to: "    if got.is_empty() {\n        return None;\n    }",
     cmd: ["test", "-p", "finweb", "--lib", "bundle::tests::collapse_bails_out_when_the_run_is_incomplete"],
+  },
+  {
+    name: "387 空心圆管内腔不减壁厚（按外径当实心圆算，米重高一大截）",
+    file: "crates/findb/src/processfee.rs",
+    from: "        let inner = d.checked_sub(h.wall.checked_mul(2i64)?)?;",
+    to: "        let inner = d;",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::管材按截面算米重和外表面积"],
+  },
+  {
+    name: "388 方矩管内腔不减壁厚（四个角都算成实心）",
+    file: "crates/findb/src/processfee.rs",
+    from: "        let iw = w.checked_sub(w2)?;",
+    to: "        let iw = w;",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::管材按截面算米重和外表面积"],
+  },
+  {
+    name: "389 没密度也照算（按 0 密度算出一支 0 kg）",
+    file: "crates/findb/src/processfee.rs",
+    from: "    if !density.is_positive() {\n        return None;\n    }",
+    to: "    if false {\n        return None;\n    }",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::管材按截面算米重和外表面积"],
+  },
+  {
+    name: "390 管材没写长度也按 0 米算（一支 0 kg / 0 ㎡）",
+    file: "crates/findb/src/processfee.rs",
+    from: "    let len_m = if h.length.is_positive() {",
+    to: "    let len_m = if true {",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::管材没写长度就算不出米和重量"],
+  },
+  {
+    name: "391 缺长度不提示，报一句看不懂就完了",
+    file: "crates/findb/src/processfee.rs",
+    from: "            if needs_len && !h.length.is_positive() {",
+    to: "            if false {",
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::管材能一路算到报价单"],
+  },
+  {
+    name: "392 按吨报空心件时还叫人去折算系数录米重（旧文案回来了）",
+    file: "crates/findb/src/processfee.rs",
+    from: '                "按吨算要三维尺寸 + 密度；空心管/方管请用 Φ / □ 前缀写规格（如 Φ25*1.5*6000）"',
+    to: '                "按吨算要三维尺寸 + 密度；空心管请在折算系数里按米重录一条"',
+    cmd: ["test", "-p", "findb", "--lib", "processfee::tests::按吨报实心件时提示管材该怎么写"],
   },
 ];
 

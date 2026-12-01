@@ -619,6 +619,12 @@ fn fill_line_from_price_list(
     l: &mut findb::sales::QuotationLine,
 ) -> findb::DbResult<Option<findb::processfee::QuotePrice>> {
     if l.unit_price.is_zero() && (!l.spec.trim().is_empty() || !l.calc_unit.trim().is_empty()) {
+        // 密度：报价单这行没有密度输入框（客户不会天天填），按物料档案里记的来。
+        // **不设默认值**：铝 2.70 与钢 7.85 差三倍，猜一个就等于把价格算错三倍。
+        // 档案里没记、又真按 kg/吨 报管材 → 由 spec_why_failed 报
+        // 「按重量算要填密度」，让人去物料档案补，而不是悄悄按钢价算。
+        let density =
+            findb::processfee::item_density(db, &l.item_code).unwrap_or(fincore::Money::ZERO);
         let p = findb::processfee::price_for_line(
             db,
             &l.item_code,
@@ -627,7 +633,7 @@ fn fill_line_from_price_list(
             &l.spec,
             &l.calc_unit,
             &l.process,
-            fincore::Money::ZERO,
+            density,
         )?;
         l.unit_price = p.unit_price;
         l.calc_qty = p.calc_qty.fmt_qty();
@@ -869,8 +875,10 @@ pub(super) async fn preview_quotation_price(
         return Err(AppError::bad_request("先选物料"));
     }
     let qty = parse_money_checked(&get("qty"))?;
+    // 密度三级取：URL 里显式给的 → 物料档案记的 → 0（真按 kg/吨 报管材时
+    // 会由 spec_why_failed 明确报「要填密度」，不会悄悄按钢价算）
     let density = if get("density").is_empty() {
-        fincore::Money::ZERO
+        findb::processfee::item_density(db, &item).unwrap_or(fincore::Money::ZERO)
     } else {
         parse_money_checked(&get("density"))?
     };

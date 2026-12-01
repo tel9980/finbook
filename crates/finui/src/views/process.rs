@@ -1197,7 +1197,7 @@ impl PriceRulesView {
         });
         ui.horizontal(|ui| {
             txt(ui, "规格");
-            widgets::text_input(ui, &mut self.q_spec, 120.0, "1250*250*3（毫米）");
+            widgets::text_input(ui, &mut self.q_spec, 150.0, "1250*250*3 / Φ25*1.5*6000");
             txt(ui, "口径");
             widgets::text_input(ui, &mut self.q_unit, 60.0, "㎡ / 米 / kg");
             txt(ui, "密度");
@@ -1212,7 +1212,9 @@ impl PriceRulesView {
             ui,
             RichText::new(
                 "口径留空的按老算法（数量就是计价数量）。填口径 + 规格的，没录折算系数也能算 —— \
-                 1250×250×3 的板一块 0.3125 ㎡；密度只有按 kg 算才用（钢 7.85、铝 2.70）。",
+                 1250×250×3 的板一块 0.3125 ㎡；密度只有按 kg 算才用（钢 7.85 / 铝 2.70）。\
+                 管材要带前缀：圆管 Φ25*1.5*6000、方矩管 □25*25*1.5*6000（外径/宽×高×壁厚×长度），\
+                 按空心截面算真实米重；不带 Φ/□ 会被当成实心件。",
             )
             .size(11.0)
             .color(palette::GRID),

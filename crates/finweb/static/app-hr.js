@@ -907,7 +907,7 @@ async function viewPriceRules(main) {
         <label>数量 <input id="pr-q-qty" style="width:80px" value="1" /></label>
         <label>规格 <input id="pr-q-spec" style="width:120px" placeholder="1250*250*3" title="毫米。没录折算系数时按规格算折合量" /></label>
         <label>口径 <select id="pr-q-unit" style="width:130px"></select></label>
-        <label title="只有按吨/按公斤折算时才用：钢 7.85、铝 2.70、铜 8.90（g/cm³）；空心料请录米重">密度 <input id="pr-q-density" style="width:64px" value="7.85" /></label>
+        <label title="按吨/按公斤折算时才用：钢 7.85、铝 2.70、铜 8.90（g/cm³）。管材写 Φ25*1.5*6000（外径*壁厚*长度）就按空心截面算，没填就用物料档案里的密度">密度 <input id="pr-q-density" style="width:64px" value="7.85" /></label>
         <label title="不填就按不分档的价算；填了只看这一档">工艺 <input id="pr-q-proc" style="width:100px" placeholder="可空" /></label>
         <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" id="pr-q-rush" /> 加急</label>
         <button class="btn primary sm" id="pr-q-run">试算</button>
@@ -931,7 +931,7 @@ async function viewPriceRules(main) {
         <button class="btn primary sm" id="pr-sp-run">算单价</button>
       </div>
       <div class="muted" style="font-size:12px">一行一个规格，单位毫米 —— 从 Excel 整列复制过来就行。算出来的只是每件多少钱，<b>不改单价表</b>。<br>
-        <b>按吨算只对实心件成立</b>（体积 × 密度）；管材、方管是空心的，几何算出来会高两三倍 —— 那种料请在「折算系数」里直接录米重（1 支 = 0.158 kg），别用这一栏。</div>
+        <b>管材请带前缀写规格</b>：圆管 <code>Φ25*1.5*6000</code>、方矩管 <code>□25*25*1.5*6000</code>（外径/宽×高×<b>壁厚</b>×<b>长度</b>，毫米），系统按空心截面算真实米重；不带 Φ/□ 会被当成实心件，算出来高三倍。长度可以不写，但按米/㎡/kg/吨算时必须有。</div>
       <textarea id="pr-sp-text" rows="5" style="width:100%;font-family:ui-monospace,Menlo,monospace;font-size:12px"
         placeholder="1200*80&#10;920*60&#10;1250*250*3"></textarea>
       <div id="pr-sp-out"></div>

@@ -324,6 +324,22 @@ impl OptionsView {
                 );
                 ui.end_row();
 
+                ui.label("单据底部条款");
+                ui.horizontal_top(|ui| {
+                    ui.add_sized(
+                        [380.0, 64.0],
+                        egui::TextEdit::multiline(&mut o.print.doc_terms)
+                            .hint_text(
+                                "付款方式、交期、含税/运费说明、开户行、质保 —— 一行一条，打印在单据最下方",
+                            ),
+                    );
+                    ui.label(
+                        RichText::new("报价单、送货单、采购订单打印时都会带；留空则不印，不留空框")
+                            .weak(),
+                    );
+                });
+                ui.end_row();
+
                 ui.label("套打偏移");
                 ui.horizontal(|ui| {
                     ui.label("左右");

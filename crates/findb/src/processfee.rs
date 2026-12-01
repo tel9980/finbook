@@ -2803,6 +2803,322 @@ pub fn spec_label(dims: &[Money]) -> String {
         .join("×")
 }
 
+// ── 空心型材（管材）：Φ25*1.5*6000 / □25*25*1.5*6000 ────────────────────
+//
+// 上面那套实心几何对管材是错的：把 25×1.5 当成"宽 25、厚 1.5"的实心板，
+// 体积会高两三倍，客户按吨付款时一眼就看出来。所以管材单独走一条路，
+// 用「外廓减内腔」算真实截面，再乘长度。
+//
+// 写法（毫米；末尾的长度可以省，省了就按"一支"报，按米/按重量时会提示补长度）：
+//   Φ25*1.5*6000        圆管：外径 25、壁厚 1.5、长 6000
+//   □25*25*1.5*6000     方/矩管：宽 25、高 25、壁厚 1.5、长 6000
+//
+// **必须带 Φ / □ 前缀**：`25*25*1.5` 与「厚 1.5 的板」在字符串上没法区分，
+// 猜错就是整单差几倍。宁可让人多打一个符号，也不做这个猜测。
+
+/// 空心型材的规格。`outer` 圆管只有 1 个（外径），方/矩管 2 个（宽、高）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hollow {
+    pub outer: Vec<Money>,
+    /// 壁厚（mm）
+    pub wall: Money,
+    /// 长度（mm）；0 = 客户没写，按"一支"报
+    pub length: Money,
+    /// true = 圆管，false = 方管/矩管
+    pub round: bool,
+}
+
+const HOLLOW_RECT_WORDS: [&str; 3] = ["方管", "矩管", "矩形管"];
+const HOLLOW_ROUND_WORDS: [&str; 2] = ["圆管", "管"];
+
+/// 认出空心件的前缀：返回 `(是否圆管, 数字部分在原文里的起始字节)`；认不出返回 `None`。
+///
+/// 返回偏移而不是借用切片，是为了不把生命周期扯进来 —— 早期版本用
+/// `fn f(t: &str, rest: &mut &str)` 直接改指针，rustc 会报
+/// 「lifetime may not live long enough」，而这里的语义本来就只是「跳过几个字节」。
+///
+/// 单拎出来另一个原因：前缀有四种写法（Φ/φ/Ø/ø/⌀、□/■/▢、圆管/管、方管/矩管/矩形管），
+/// 全塞进 `parse_hollow` 就是四层嵌套的 `if let … else { return None }`，读起来像猜谜。
+fn hollow_prefix(t: &str) -> Option<(bool, usize)> {
+    if let Some(r) = t.strip_prefix(['Φ', 'φ', 'Ø', 'ø', '⌀']) {
+        return Some((true, r.as_ptr() as usize - t.as_ptr() as usize));
+    }
+    if let Some(r) = t.strip_prefix(['□', '■', '▢']) {
+        return Some((false, r.as_ptr() as usize - t.as_ptr() as usize));
+    }
+    if let Some(w) = HOLLOW_ROUND_WORDS.iter().find(|w| t.starts_with(**w)) {
+        return Some((true, w.len()));
+    }
+    if let Some(w) = HOLLOW_RECT_WORDS
+        .iter()
+        .find(|w| t.starts_with(**w) || t.starts_with(&format!("{w}名")))
+    {
+        // 「方管名」也算前缀，所以偏移要按实际吃掉的字数算
+        let used = if t.starts_with(&format!("{w}名")) {
+            w.len() + '名'.len_utf8()
+        } else {
+            w.len()
+        };
+        return Some((false, used));
+    }
+    None
+}
+
+/// 解析空心型材规格。没有 Φ / □ 前缀一律 `None` —— 那是实心件的地盘。
+///
+/// 宽进：`φ25×1.5`、`Φ 25 * 1.5 * 6000`、`圆管25*1.5`、`方管25*25*1.5` 都认；
+/// 严出：壁厚填得比外径还厚（管子会变成负内腔）直接 `None`，不算出一个正数糊弄人。
+pub fn parse_hollow(s: &str) -> Option<Hollow> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 前缀（Φ / □ / 圆管 / 方管…）：认不出就整条不算空心件
+    let (round, used) = hollow_prefix(t)?;
+    let rest = &t[used..];
+    // 前缀后面可能紧跟「名」或者冒号，例如「方管：25*25*1.5」
+    let rest =
+        rest.trim_start_matches(|c: char| c == '：' || c == ':' || c == '名' || c.is_whitespace());
+    let mut nums: Vec<Money> = Vec::new();
+    for raw in rest.split(|c: char| SPEC_SEPS.contains(&c)) {
+        let piece = raw.trim().trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || matches!(c, 'ｍ' | 'Ｍ' | '㎜' | '㎝')
+        });
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let v = Money::parse(piece).ok()?;
+        if !v.is_positive() || nums.len() >= 4 {
+            return None;
+        }
+        nums.push(v);
+    }
+    // 圆管：外径 + 壁厚 [+ 长度]；方/矩管：宽 + 高 + 壁厚 [+ 长度]
+    let (outer, wall, length) = if round {
+        match nums.len() {
+            2 => (vec![nums[0]], nums[1], Money::ZERO),
+            3 => (vec![nums[0]], nums[1], nums[2]),
+            _ => return None,
+        }
+    } else {
+        match nums.len() {
+            3 => (vec![nums[0], nums[1]], nums[2], Money::ZERO),
+            4 => (vec![nums[0], nums[1]], nums[2], nums[3]),
+            _ => return None,
+        }
+    };
+    let wall2 = wall.checked_mul(2i64)?;
+    let min_outer = outer.iter().copied().min()?;
+    // 两倍壁厚必须小于外廓，否则内腔为零或为负 —— 那不是管子，是实心棒（或填错了）
+    if wall2 >= min_outer {
+        return None;
+    }
+    Some(Hollow {
+        outer,
+        wall,
+        length,
+        round,
+    })
+}
+
+/// 空心型材的展示写法：`Φ25×1.5×6000` / `□25×25×1.5×6000`（长度 0 就不写）。
+pub fn hollow_label(h: &Hollow) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(if h.round {
+        "Φ".to_string()
+    } else {
+        "□".to_string()
+    });
+    let mut dims: Vec<Money> = h.outer.clone();
+    dims.push(h.wall);
+    if h.length.is_positive() {
+        dims.push(h.length);
+    }
+    parts.push(spec_label(&dims));
+    parts.concat()
+}
+
+/// 截面面积（mm²）：圆管 π/4·(D²−d²)，方矩管 W·H−(W−2t)(H−2t)。
+///
+/// 方矩管按直角算（忽略圆角）。加工厂报价用的规格本来就是名义尺寸，
+/// 圆角那点面积差（25×25×1.5 上不到 3%）比"把空心当实心"的两三倍小两个数量级。
+fn hollow_section_mm2(h: &Hollow) -> Option<Money> {
+    let pi4 = Money::parse_or_zero("0.7853981633974483");
+    if h.round {
+        let d = h.outer[0];
+        let inner = d.checked_sub(h.wall.checked_mul(2i64)?)?;
+        let d2 = d.checked_mul(d)?;
+        let i2 = inner.checked_mul(inner)?;
+        d2.checked_sub(i2)?.checked_mul(pi4)
+    } else {
+        let w = h.outer[0];
+        let hh = h.outer[1];
+        let w2 = h.wall.checked_mul(2i64)?;
+        let iw = w.checked_sub(w2)?;
+        let ih = hh.checked_sub(w2)?;
+        w.checked_mul(hh)?.checked_sub(iw.checked_mul(ih)?)
+    }
+}
+
+/// 米重（kg/m）= 截面 mm² × 密度 g/cm³ ÷ 1000。
+///
+/// 这个数就是加工厂手里那个「一支 0.158 kg」的来源，算出来给人核对，
+/// 别让人再去翻型材手册。
+pub fn hollow_mass_per_m(h: &Hollow, density: Money) -> Option<Money> {
+    if !density.is_positive() {
+        return None;
+    }
+    hollow_section_mm2(h)?
+        .checked_mul(density)?
+        .checked_div(m_1000())
+        .map(|v| v.round_dp(4))
+}
+
+/// 每米外表面（㎡/m）：圆管 π·D，方矩管 2·(W+H)，都把 mm 换成 m。
+///
+/// 氧化加工按表面积计价的厂直接要这个数 —— 报「80 元一个平方」时，
+/// 按外表面算才是客户认的口径（内表面不算钱，除非另有约定）。
+pub fn hollow_surface_per_m(h: &Hollow) -> Option<Money> {
+    let pi = Money::parse_or_zero("3.1415926535897932");
+    let perim_mm = if h.round {
+        h.outer[0].checked_mul(pi)?
+    } else {
+        h.outer[0].checked_add(h.outer[1])?.checked_mul(2i64)?
+    };
+    perim_mm.checked_div(m_1000()).map(|v| v.round_dp(4))
+}
+
+/// 1 件折合多少计价单位（空心型材版）。
+pub fn hollow_factor(h: &Hollow, unit: &str, density: Money) -> Option<Money> {
+    let u = unit.trim();
+    let len_m = if h.length.is_positive() {
+        Some(h.length.checked_div(1000i64)?)
+    } else {
+        None
+    };
+    match u {
+        "只" | "条" | "件" | "个" | "支" | "片" | "套" | "根" => Some(Money::ONE),
+        "米" | "米长" | "m" => len_m.map(|v| v.round_dp(4)),
+        "㎡" | "平方" | "平方米" | "平米" => hollow_surface_per_m(h)?
+            .checked_mul(len_m?)
+            .map(|v| v.round_dp(4)),
+        "kg" | "公斤" | "千克" => hollow_mass_per_m(h, density)?
+            .checked_mul(len_m?)
+            .map(|v| v.round_dp(4)),
+        _ if is_ton_unit(u) => hollow_mass_per_m(h, density)?
+            .checked_mul(len_m?)?
+            .checked_div(m_1000())
+            .map(|v| v.round_dp(TON_SCALE as u32)),
+        _ => None,
+    }
+}
+
+/// 这个规格串是不是管材（带 Φ / □ 前缀或「圆管 / 方管」字样）。
+///
+/// 调用方拿它决定报错该说什么：管材缺的是长度或密度，实心件缺的是三维尺寸。
+pub fn is_hollow_spec(spec: &str) -> bool {
+    parse_hollow(spec).is_some()
+}
+
+/// 规格的规范写法（管材带 Φ/□，实心是 `1250×250×3`）。看不懂 → `None`。
+pub fn spec_label_str(spec: &str) -> Option<String> {
+    if let Some(h) = parse_hollow(spec) {
+        Some(hollow_label(&h))
+    } else {
+        parse_spec(spec).map(|d| spec_label(&d))
+    }
+}
+
+/// 规格折合量（管材、实心自动分流）。看不懂规格或口径算不了 → `None`。
+///
+/// 分流只在这一处判断：`Φ` / `□` 开头的走空心几何，其余走实心体积。
+/// 两个入口（批量算价、报价单算价）都调它，才不会出现「批量说 0.158、
+/// 报价单说 0.55」那种同一支管子两个重量的事。
+pub fn spec_factor_str(spec: &str, unit: &str, density: Money) -> Option<Money> {
+    if let Some(h) = parse_hollow(spec) {
+        hollow_factor(&h, unit, density)
+    } else {
+        spec_factor(&parse_spec(spec)?, unit, density)
+    }
+}
+
+/// 一个规格解析出来的几何：实心（若干毫米尺寸）或空心（管材）。
+#[derive(Clone, Debug)]
+pub enum SpecGeom {
+    Solid(Vec<Money>),
+    Hollow(Hollow),
+}
+
+/// 规格里用来分档比大小的那几个数（毫米）。管材取外廓尺寸。
+pub fn geom_dims(g: &SpecGeom) -> &[Money] {
+    match g {
+        SpecGeom::Solid(d) => d,
+        SpecGeom::Hollow(h) => &h.outer,
+    }
+}
+
+/// 几何的规范写法。单子上印的是这个，不要印客户随手打的原串。
+pub fn geom_label(g: &SpecGeom) -> String {
+    match g {
+        SpecGeom::Solid(d) => spec_label(d),
+        SpecGeom::Hollow(h) => hollow_label(h),
+    }
+}
+
+/// 解析规格（实心 / 空心自动识别），返回几何 + 规范写法。
+///
+/// 管材必须先认，因为 `Φ25*1.5` 用实心那套会被读成「宽 25 厚 1.5 的板」，
+/// 体积高两三倍 —— 认错了就是整单差几倍，不是差一点。
+pub fn parse_spec_any(spec: &str) -> Option<(SpecGeom, String)> {
+    if let Some(h) = parse_hollow(spec) {
+        let label = hollow_label(&h);
+        Some((SpecGeom::Hollow(h), label))
+    } else {
+        parse_spec(spec).map(|d| {
+            let label = spec_label(&d);
+            (SpecGeom::Solid(d), label)
+        })
+    }
+}
+
+/// 规格折合量（实心 / 空心分流）。
+pub fn spec_factor_any(g: &SpecGeom, unit: &str, density: Money) -> Option<Money> {
+    match g {
+        SpecGeom::Solid(d) => spec_factor(d, unit, density),
+        SpecGeom::Hollow(h) => hollow_factor(h, unit, density),
+    }
+}
+
+/// 算不出折合量时给人看的原因 —— 说清楚缺的是「长度」「密度」还是「这个口径不支持」。
+pub fn spec_why_failed(g: &SpecGeom, unit: &str, density: Money) -> String {
+    let u = unit.trim();
+    let weight_unit = matches!(u, "kg" | "公斤" | "千克") || is_ton_unit(u);
+    match g {
+        SpecGeom::Hollow(h) => {
+            let needs_len =
+                weight_unit || matches!(u, "米" | "米长" | "m" | "㎡" | "平方" | "平方米" | "平米");
+            if needs_len && !h.length.is_positive() {
+                format!("管材按「{u}」算要写长度 —— 写成 Φ25*1.5*6000 这样（外径*壁厚*长度，毫米）")
+            } else if weight_unit && !density.is_positive() {
+                "按重量算要填密度（钢 7.85、铝 2.70、铜 8.90）".to_string()
+            } else {
+                format!("「{u}」这个口径按管材算不了（只 / 条 / 米 / ㎡ / kg / 吨 才行）")
+            }
+        }
+        SpecGeom::Solid(_) => {
+            if matches!(u, "kg" | "公斤" | "千克") {
+                "按重量算要三维尺寸 + 密度（钢 7.85、铝 2.70、铜 8.90）".to_string()
+            } else if is_ton_unit(u) {
+                "按吨算要三维尺寸 + 密度；空心管/方管请用 Φ / □ 前缀写规格（如 Φ25*1.5*6000）"
+                    .to_string()
+            } else {
+                format!("「{u}」这个口径按规格算不了（只 / 条 / 米 / ㎡ / kg 才行）")
+            }
+        }
+    }
+}
+
 /// 1 件折合多少计价单位。看不懂的口径 / 尺寸不够 / 密度缺失 → `None`。
 ///
 /// 返回 4 位小数：1250×250 的板一块是 0.3125 ㎡，只留 2 位就变 0.31，
@@ -2945,28 +3261,25 @@ pub fn spec_prices(rate: Money, unit: &str, specs: &[String], density: Money) ->
         if spec.is_empty() {
             continue;
         }
-        let Some(dims) = parse_spec(spec) else {
+        let Some(dims) = parse_spec_any(spec) else {
             out.push(SpecPrice {
                 spec: spec.to_string(),
                 dims: String::new(),
                 factor: Money::ZERO,
                 price: Money::ZERO,
-                note: "看不懂这个规格 —— 写成 1250*250*3 这样（毫米）".to_string(),
+                note: "看不懂这个规格 —— 实心件写成 1250*250*3、管材写成 Φ25*1.5*6000 这样（毫米）"
+                    .to_string(),
             });
             continue;
         };
-        let label = spec_label(&dims);
-        let Some(factor) = spec_factor(&dims, unit, density) else {
+        let label = dims.1.clone();
+        let Some(factor) = spec_factor_any(&dims.0, unit, density) else {
             out.push(SpecPrice {
                 spec: spec.to_string(),
                 dims: label,
                 factor: Money::ZERO,
                 price: Money::ZERO,
-                note: if matches!(unit.trim(), "kg" | "公斤" | "千克") {
-                    "按重量算要三维尺寸 + 密度（钢 7.85、铝 2.70、铜 8.90）".to_string()
-                } else {
-                    format!("「{unit}」这个口径按规格算不了（只 / 条 / 米 / ㎡ / kg 才行）")
-                },
+                note: spec_why_failed(&dims.0, unit, density),
             });
             continue;
         };
@@ -3026,14 +3339,14 @@ pub fn quote_with_spec(
     if item.is_empty() {
         return Err(FinError::msg("先选物料：不同物料的单价不一样").into());
     }
-    let dims_opt = parse_spec(spec);
+    let geom_opt = parse_spec_any(spec);
     // 没指定口径：按规格定档，用这一档自己的口径。
     // 「200cm 以下 0.2 元/件、以上 1.5 元/米」这种价，口径本来就是档位决定的 ——
     // 让人先选口径再算，等于让他把档位判断在脑子里做一遍。
     if unit.is_empty() {
-        let dims = dims_opt.as_ref().ok_or_else(|| {
+        let dims = geom_opt.as_ref().map(|(g, _)| geom_dims(g)).ok_or_else(|| {
             FinError::msg(format!(
-                "没选口径时要用规格定档，但「{spec}」看不懂 —— 写成 1250*250*3 这样（毫米）"
+                "没选口径时要用规格定档，但「{spec}」看不懂 —— 实心件写成 1250*250*3、管材写成 Φ25*1.5*6000 这样（毫米）"
             ))
         })?;
         // 这一步还不知道按哪种口径折算，也就没有「计价数量」可比 ——
@@ -3059,22 +3372,14 @@ pub fn quote_with_spec(
             String::new(),
         ),
         _ => {
-            let dims = dims_opt.as_ref().ok_or_else(|| {
+            let geom = geom_opt.as_ref().map(|(g, _)| g).ok_or_else(|| {
                 FinError::msg(format!(
-                    "物料 {item} 没设「1 {item} = ? {unit}」的折算系数；填了规格也能算，但「{spec}」看不懂 —— 写成 1250*250*3 这样（毫米）"
+                    "物料 {item} 没设「1 {item} = ? {unit}」的折算系数；填了规格也能算，但「{spec}」看不懂 —— 实心件写成 1250*250*3、管材写成 Φ25*1.5*6000 这样（毫米）"
                 ))
             })?;
-            let label = spec_label(dims);
-            let f = spec_factor(dims, &unit, density).ok_or_else(|| {
-                let why = if is_ton_unit(&unit) {
-                    "按吨算要三维尺寸，还要填密度（钢 7.85、铝 2.70、铜 8.90）。\
-                     空心管/方管算不准 —— 请在「折算系数」里按米重录一条（如 1 支 = 0.158 kg）"
-                        .to_string()
-                } else if matches!(unit.as_str(), "kg" | "公斤" | "千克") {
-                    "按重量算要三维尺寸，还要填密度（钢 7.85、铝 2.70、铜 8.90）".to_string()
-                } else {
-                    format!("「{unit}」这个口径要 2 个尺寸")
-                };
+            let label = geom_label(geom);
+            let f = spec_factor_any(geom, &unit, density).ok_or_else(|| {
+                let why = spec_why_failed(geom, &unit, density);
                 FinError::msg(format!("规格 {label} 按「{unit}」算不出折合量：{why}"))
             })?;
             let sc = if is_ton_unit(&unit) { TON_SCALE } else { 4 };
@@ -3089,10 +3394,16 @@ pub fn quote_with_spec(
         .into());
     }
     // 有规格就让分档价参与（含端点判定），没有就只认不分档的价。
-    let mut hit = match dims_opt.as_deref() {
-        Some(d) if !d.is_empty() => {
-            match_rule_full(db, item, customer, &unit, process, Some(d), Some(calc_qty))?
-        }
+    let mut hit = match geom_opt.as_ref() {
+        Some((g, _)) if !geom_dims(g).is_empty() => match_rule_full(
+            db,
+            item,
+            customer,
+            &unit,
+            process,
+            Some(geom_dims(g)),
+            Some(calc_qty),
+        )?,
         _ => None,
     };
     if hit.is_none() {
@@ -3123,6 +3434,26 @@ pub fn quote_with_spec(
         calc_unit: unit,
         quote: q,
     })
+}
+
+/// 存货档案上的密度（`props_json.density`，g/cm³）——管材按 kg/吨 报时用。
+///
+/// **没有就不猜**：铝 2.70 与钢 7.85 差近三倍，默认成钢价就是把铝管报成三倍价。
+/// 返回 `None` 时由 [`spec_why_failed`] 提示「去物料档案补密度」。
+pub fn item_density(db: &Db, item: &str) -> Option<Money> {
+    let props: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT props_json FROM aux_entity WHERE kind='item' AND code=?1",
+            [item],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    props
+        .and_then(|p| serde_json::from_str::<HashMap<String, String>>(&p).ok())
+        .and_then(|m| m.get("density").map(|s| Money::parse_or_zero(s.trim())))
+        .filter(|v| v.is_positive())
 }
 
 fn item_names(db: &Db) -> DbResult<HashMap<String, String>> {
@@ -4045,6 +4376,240 @@ MB03,米,x,2
             spec_factor(&d, "吨", m("7.85")),
             Some(m("0.007359375")),
             "7.3594 kg 折吨要留 9 位，留 4 位就成了 0.0074（差 0.5 元/吨价）"
+        );
+    }
+
+    // ── v1.8.136 空心型材 ─────────────────────────────────────────────
+
+    #[test]
+    fn 管材规格要带前缀才认() {
+        // 圆管：外径*壁厚*长度
+        let h = parse_hollow("Φ25*1.5*6000").unwrap();
+        assert!(h.round);
+        assert_eq!(h.outer, vec![m("25")]);
+        assert_eq!(h.wall, m("1.5"));
+        assert_eq!(h.length, m("6000"));
+        assert_eq!(hollow_label(&h), "Φ25×1.5×6000");
+
+        // 方矩管：宽*高*壁厚*长度
+        let h = parse_hollow("□25*25*1.5*6000").unwrap();
+        assert!(!h.round);
+        assert_eq!(h.outer, vec![m("25"), m("25")]);
+        assert_eq!(hollow_label(&h), "□25×25×1.5×6000");
+
+        // 宽容写法：全角、空格、中文名、毫米后缀
+        for s in [
+            "φ25×1.5×6000",
+            "Φ 25 * 1.5 * 6000",
+            "圆管25*1.5*6000",
+            "Φ25mm*1.5mm*6000mm",
+        ] {
+            let h = parse_hollow(s).unwrap_or_else(|| panic!("这个写法该认：{s}"));
+            assert!(h.round, "{s}");
+            assert_eq!(h.wall, m("1.5"), "{s}");
+        }
+        let h = parse_hollow("方管：25*25*1.5*6000").unwrap();
+        assert!(!h.round);
+        assert_eq!(h.outer, vec![m("25"), m("25")]);
+
+        // **没前缀一律不认**：25*25*1.5 与「厚 1.5 的板」在字符串上分不清
+        for s in ["25*25*1.5", "1200*80", "1250*250*3", ""] {
+            assert!(parse_hollow(s).is_none(), "这个不该当管材：{s}");
+        }
+        // 壁厚填得比外径还厚（内腔为零/负）→ 不算，不糊弄一个正数出来
+        assert!(parse_hollow("Φ25*13*6000").is_none(), "2×13 > 25");
+        assert!(parse_hollow("Φ25*12.5*6000").is_none(), "2×12.5 = 25");
+        // 数字个数不对
+        assert!(parse_hollow("Φ25").is_none());
+        assert!(parse_hollow("□25*25*1.5*6000*7").is_none());
+    }
+
+    #[test]
+    fn 管材按截面算米重和外表面积() {
+        // 圆管 Φ25×1.5：截面 = π/4·(25²−22²) = 110.74 mm²
+        let h = parse_hollow("Φ25*1.5*6000").unwrap();
+        assert_eq!(
+            hollow_mass_per_m(&h, m("7.85")),
+            Some(m("0.8693")),
+            "110.74 mm² × 7.85 ÷ 1000"
+        );
+        // 外表面积 = π·D = π×25mm = 0.0785 ㎡/m
+        assert_eq!(hollow_surface_per_m(&h), Some(m("0.0785")));
+        assert_eq!(
+            hollow_factor(&h, "㎡", Money::ZERO),
+            Some(m("0.4710")),
+            "0.0785 ㎡/m × 6 米"
+        );
+        assert_eq!(hollow_factor(&h, "米", Money::ZERO), Some(m("6")));
+        assert_eq!(hollow_factor(&h, "支", Money::ZERO), Some(Money::ONE));
+        // 没密度不算重量
+        assert_eq!(hollow_factor(&h, "kg", Money::ZERO), None);
+        assert_eq!(hollow_mass_per_m(&h, Money::ZERO), None);
+
+        // 方管 □25×25×1.5：截面 = 25²−22² = 141 mm²（比圆管大 —— 圆角省掉的面积）
+        let h = parse_hollow("□25*25*1.5*6000").unwrap();
+        assert_eq!(hollow_mass_per_m(&h, m("7.85")), Some(m("1.1069")));
+        // 外表面积 = 2·(25+25) = 100mm = 0.1 ㎡/m
+        assert_eq!(hollow_surface_per_m(&h), Some(m("0.1")));
+        assert_eq!(hollow_factor(&h, "㎡", Money::ZERO), Some(m("0.6")));
+        // 吨：1.1069 kg/m × 6 = 6.6414 kg = 0.0066414 吨（9 位，别留 4 位）
+        assert_eq!(
+            hollow_factor(&h, "吨", m("7.85")),
+            Some(m("0.0066414")),
+            "按吨报价要留 9 位，留 4 位一支就差几分钱"
+        );
+    }
+
+    #[test]
+    fn 管材没写长度就算不出米和重量() {
+        let h = parse_hollow("Φ25*1.5").unwrap();
+        assert_eq!(h.length, Money::ZERO);
+        // 数件不受影响
+        assert_eq!(hollow_factor(&h, "只", Money::ZERO), Some(Money::ONE));
+        // 「按米」「按㎡」「按kg」「按吨」都要长度 —— 没长度就明说，别按 0 算
+        assert_eq!(hollow_factor(&h, "米", Money::ZERO), None);
+        assert_eq!(hollow_factor(&h, "㎡", Money::ZERO), None);
+        assert_eq!(hollow_factor(&h, "kg", m("7.85")), None);
+        assert_eq!(hollow_factor(&h, "吨", m("7.85")), None);
+    }
+
+    #[test]
+    fn 规格分流失心不串门() {
+        // 实心串照样走实心几何，别被管材那套抢走
+        let (g, label) = parse_spec_any("1250*250*3").unwrap();
+        assert!(matches!(g, SpecGeom::Solid(_)));
+        assert_eq!(label, "1250×250×3");
+        assert_eq!(
+            spec_factor_any(&g, "㎡", Money::ZERO),
+            Some(m("0.3125")),
+            "实心面积不能变"
+        );
+
+        // 管材串走空心几何
+        let (g, label) = parse_spec_any("Φ25*1.5*6000").unwrap();
+        assert!(matches!(g, SpecGeom::Hollow(_)));
+        assert_eq!(label, "Φ25×1.5×6000");
+        assert_eq!(
+            spec_factor_any(&g, "㎡", Money::ZERO),
+            Some(m("0.4710")),
+            "管材外表面积"
+        );
+        // 分档比大小用外廓尺寸
+        assert_eq!(geom_dims(&g), &[m("25")]);
+
+        // 认不出就是认不出
+        assert!(parse_spec_any("坏行").is_none());
+    }
+
+    #[test]
+    fn 批量算价认得管材() {
+        // 「8000 元一吨」的管材：Φ25×1.5×6000 一支 6.6414 kg 的方管对照
+        let rows = spec_prices(
+            m("8000"),
+            "吨",
+            &["Φ25*1.5*6000".to_string(), "□25*25*1.5*6000".to_string()],
+            m("7.85"),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].dims, "Φ25×1.5×6000");
+        assert_eq!(rows[1].dims, "□25×25×1.5×6000");
+        assert!(rows[0].factor.is_positive(), "圆管要算出吨位");
+        assert!(rows[1].factor.is_positive(), "方管要算出吨位");
+        assert!(rows[0].note.is_empty() && rows[1].note.is_empty());
+
+        // 忘写长度 → 说清「要写长度」，不是「看不懂」
+        let rows = spec_prices(m("8000"), "吨", &["Φ25*1.5".to_string()], m("7.85"));
+        assert!(
+            rows[0].note.contains("长度"),
+            "该提示补长度：{}",
+            rows[0].note
+        );
+    }
+
+    #[test]
+    fn 管材能一路算到报价单() {
+        let db = crate::tests::mem();
+        // 「8 元一公斤」的加工费：Φ25×1.5×6000 的圆管一支 5.2158 kg → 10 支 417.26 元
+        // （0.8693 kg/m × 6 m = 5.2158 kg/支 —— 米重乘长度，别把米重当支重）
+        let mut r = rule("按公斤", "kg", "8", "0", "0", "0");
+        r.item_code = "G01".to_string();
+        rule_save(&db, &mut r).unwrap();
+
+        let q = quote_with_spec(
+            &db,
+            "G01",
+            "",
+            "Φ25*1.5*6000",
+            m("10"),
+            "kg",
+            m("7.85"),
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(q.basis, "spec");
+        assert_eq!(q.dims, "Φ25×1.5×6000", "单子上印管材写法");
+        assert_eq!(q.factor, m("5.2158"), "一支 6 米的重量，不是米重");
+        assert_eq!(q.calc_qty, m("52.158"));
+        assert_eq!(q.quote.total, m("417.26"), "52.158 kg × 8 元");
+
+        // 没填密度：明说缺密度，别按 0 算出一支 0 kg
+        let err = quote_with_spec(
+            &db,
+            "G01",
+            "",
+            "Φ25*1.5*6000",
+            m("1"),
+            "kg",
+            Money::ZERO,
+            "",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("密度"), "实际：{err}");
+
+        // 没写长度：明说缺长度（按 kg 算必须有长度）
+        let err = quote_with_spec(
+            &db,
+            "G01",
+            "",
+            "Φ25*1.5",
+            m("1"),
+            "kg",
+            m("7.85"),
+            "",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("长度"), "实际：{err}");
+    }
+
+    #[test]
+    fn 按吨报实心件时提示管材该怎么写() {
+        let db = crate::tests::mem();
+        let mut r = rule("按吨", "吨", "5000", "0", "0", "0");
+        r.item_code = "MB01".to_string();
+        rule_save(&db, &mut r).unwrap();
+        // 两维实心件按吨算不了 —— 提示里要给出管材的正确写法，而不是旧那句「去录米重」
+        let err = quote_with_spec(
+            &db,
+            "MB01",
+            "",
+            "1250*250",
+            m("1"),
+            "吨",
+            m("7.85"),
+            "",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Φ"), "该提示带前缀写管材：{err}");
+        assert!(
+            !err.contains("折算系数"),
+            "旧文案「去折算系数录米重」已过时：{err}"
         );
     }
 

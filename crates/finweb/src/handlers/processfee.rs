@@ -261,7 +261,12 @@ pub(super) async fn quote_fee(
     // 「200cm 以下按件 0.2 元、以上按米 1.5 元」这种价，口径本来就是档位决定的。
     if !get("spec").is_empty() {
         let stock_qty = parse_money_checked(get("stock_qty"))?;
-        let density = money_or_zero(get("density"))?;
+        // 密度三级取：URL 显式给的 → 物料档案记的 → 0（管材按 kg/吨 报时缺密度会明确报错）
+        let density = if get("density").is_empty() {
+            findb::processfee::item_density(&user.db, get("item")).unwrap_or(fincore::Money::ZERO)
+        } else {
+            money_or_zero(get("density"))?
+        };
         let sq = findb::processfee::quote_with_spec(
             &user.db,
             get("item"),
