@@ -98,6 +98,7 @@ pub fn build(path: &Path) {
         ar_aging_start: "ship".into(),
         prepay_gate: String::new(),
         require_audit: false,
+        strict_cash: String::new(),
         voucher_words: fincore::chart::default_voucher_words(),
         print: Default::default(),
     };

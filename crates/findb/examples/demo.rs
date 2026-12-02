@@ -106,6 +106,11 @@ fn main() {
         (AuxKind::Employee, "E02", "李红"),
         (AuxKind::Bank, "B01", "工行基本户 6222****8888"),
         (AuxKind::Bank, "B02", "建行一般户 3310****6666"),
+        // 存货档案：凭证里 140501 挂了 item 辅助核算，若这里不建，
+        // 存货明细账/收发存汇总/批次成本全都查不到这个物料的名字（只剩光秃秃的编码）。
+        // 以前这两个物料就是这样悬空引用的 —— 账能做平，但明细表永远空着。
+        (AuxKind::Item, "I01", "A产品（外购成品）"),
+        (AuxKind::Item, "I02", "B产品（外购成品）"),
     ];
     let mut n = 0;
     for (kind, code, name) in &auxs {
@@ -121,6 +126,9 @@ fn main() {
     opts.company = "示例商贸有限公司".to_string();
     opts.tax_no = "91330100MA2DEMO88".to_string();
     opts.start_period = Period::new(2026, 1).unwrap();
+    // 数量核算必须开：否则 140501 上的数量/单价录了也不进「数量金额式」账簿，
+    // 演示账套里那两笔存货分录就只是两个没有数量的金额。
+    opts.enable_qty = true;
     db.set_options(&opts).expect("写账套参数");
 
     // ---------- 一整月的已记账凭证 ----------
@@ -300,6 +308,60 @@ fn main() {
         }
     }
     println!("导入并记账 {} 张凭证", ids.len());
+
+    // ---------- 库存流水 ----------
+    //
+    // 凭证上的「数量」只进明细账，**不进收发存**。收发存台账读的是 stock_move
+    // 表，由采购入库/销售出库等业务单据写入。演示账套若只录凭证不写流水，
+    // 「库存」视图里永远是 0 条 —— 新手会以为软件坏了。
+    //
+    // 这里按凭证的业务含义补两条流水（买入 100 件、结转卖出 100 件），
+    // 使「收发存汇总」与凭证上的库存数量对得上。
+    {
+        use findb::business::{stock_insert, StockKind, StockMove};
+        let wh = findb::warehouse::default_code(&db).unwrap_or_else(|_| "01".to_string());
+        let moves = [
+            (
+                "2026-01-05",
+                StockKind::Purchase,
+                "I01",
+                "100",
+                "500",
+                "50000",
+                "赊购 A 产品 100 件",
+            ),
+            (
+                "2026-01-25",
+                StockKind::Sale,
+                "I02",
+                "-100",
+                "450",
+                "-45000",
+                "结转 B 产品销售成本 100 件",
+            ),
+        ];
+        let mut mn = 0;
+        for (date, kind, item, qty, price, amount, memo) in moves {
+            let mv = StockMove {
+                id: 0,
+                period: p,
+                biz_date: NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("date"),
+                kind,
+                item: item.to_string(),
+                warehouse: wh.clone(),
+                batch_no: String::new(),
+                qty: m(qty),
+                price: m(price),
+                amount: m(amount),
+                voucher_id: None,
+                memo: memo.to_string(),
+            };
+            if stock_insert(&db, &mv).is_ok() {
+                mn += 1;
+            }
+        }
+        println!("补齐库存流水 {mn} 条");
+    }
 
     // 已记账分录即入余额（见 README §5「余额口径」），不需要先结账，
     // 余额表 / 三大报表现在就能查出数。

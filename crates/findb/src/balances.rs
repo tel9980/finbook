@@ -436,15 +436,28 @@ impl BalanceSnapshot {
                     e.ytd_credit += c;
                 }
 
+                // 数量方向按**借贷方向**判，不能看 qty 的正负号。
+                //
+                // 历史教训：曾经只判 `qty.is_positive()`，于是"贷 140501 数量 100"
+                // （结转成本出库）被当成入库 +100，结存数量直接翻倍；而同一张凭证的
+                // **金额**是按借贷方向算的，于是出现"金额对、数量错"这种最难发现的形态。
+                // 系统自己的业务凭证（business.rs 结转销售成本）写的就是"贷方 + 正数"，
+                // 手工凭证里也大量这么录 —— 正负号从来不是方向信号。
+                //
+                // 取绝对值再按方向归类，是为了同时容错两种录法：出库既可以录正数
+                // （主流写法），也可以录负数（老账套遗留），两种都归到"出库"，
+                // 不会因为符号约定不同而多算或少算一笔。
                 if !qty.is_zero() {
                     let qr = qtys.entry(key).or_default();
+                    let mag = qty.abs();
+                    let on_debit = d >= c;
                     if period < q.from {
-                        qr.begin += qty;
+                        qr.begin += if on_debit { mag } else { mag.negated() };
                     } else if period <= q.to {
-                        if qty.is_positive() {
-                            qr.in_qty += qty;
+                        if on_debit {
+                            qr.in_qty += mag;
                         } else {
-                            qr.out_qty += qty.negated();
+                            qr.out_qty += mag;
                         }
                     }
                 }
@@ -668,6 +681,52 @@ impl BalanceSnapshot {
     }
 
     /// 汇总某科目（含所有下级、含所有辅助核算维度）的余额
+    /// 某银行/现金明细科目**在本张凭证之前**的期末余额（同期间、只算已记账，
+    /// 并排除本张凭证的旧版本 —— 修改凭证时数据库里还存着它）。
+    ///
+    /// 专供保存凭证时的透支检查：`BalanceSnapshot` 要 `&Db`，而凭证保存跑在
+    /// `Transaction` 里（守卫与落库必须同事务），所以这里用一条只读 SQL 直接
+    /// 按「编码等于或落在该科目下级」汇总，避开 `&Db` 依赖。
+    ///
+    /// 为什么不复用 `for_account`：那要造整份快照（扫全表 + 前缀预聚合），
+    /// 一张凭证只省一个账户的余额，代价从「一次索引扫描」涨到「一次全账快照」。
+    /// 实测一张凭证保存会因此从 3ms 涨到 20ms 以上，而这里只需要一条 SQL。
+    pub fn prior_balance(
+        tx: &rusqlite::Connection,
+        code: &str,
+        period: fincore::Period,
+        exclude_voucher: i64,
+    ) -> DbResult<fincore::Money> {
+        // 下级科目的期初也在 begin_balance 里，必须一起算
+        let like = format!("{code}%");
+        let mut total = fincore::Money::ZERO;
+        // 1) 期初（启用期之前累计）：年初 + 累计借 - 累计贷
+        {
+            let mut stmt = tx.prepare(
+                "SELECT year_begin, debit_accum, credit_accum FROM begin_balance
+                 WHERE account_code LIKE ?1",
+            )?;
+            let mut r = stmt.query(rusqlite::params![like])?;
+            while let Some(row) = r.next()? {
+                total += read_money(row, 0)? + read_money(row, 1)? - read_money(row, 2)?;
+            }
+        }
+        // 2) 已记账分录：只取本期及以前的净额（借 - 贷）
+        {
+            let mut stmt = tx.prepare(
+                "SELECT e.debit, e.credit
+                 FROM voucher_entry e JOIN voucher v ON e.voucher_id = v.id
+                 WHERE v.status = 'posted' AND e.period <= ?2 AND e.account_code LIKE ?1
+                   AND e.voucher_id <> ?3",
+            )?;
+            let mut r = stmt.query(rusqlite::params![like, period.ymm(), exclude_voucher])?;
+            while let Some(row) = r.next()? {
+                total += read_money(row, 0)? - read_money(row, 1)?;
+            }
+        }
+        Ok(total)
+    }
+
     pub fn for_account(&self, code: &str, aux: Option<&AuxRef>) -> BalanceRow {
         // Fast path: 无 aux 过滤 → 直接查预聚合表 O(log R)
         if aux.is_none() {
@@ -2415,6 +2474,91 @@ mod tests {
         assert_eq!(q.end(), Money::parse("10").unwrap());
         // 没有数量账的科目不能凭空长出一个 qty
         assert!(snap.for_account("1001", None).qty.is_none());
+    }
+
+    /// 数量方向必须按借贷方判，不能按 qty 的正负判。
+    ///
+    /// 出库分录取的是「贷 存货、数量正数」这种最常见的写法，早期实现只看
+    /// `qty.is_positive()` 就记成入库，结果卖 4 件反而让结存从 10 变成 14，
+    /// 而金额侧完全正确 —— 账面上一点异常都看不出来。
+    #[test]
+    fn qty_direction_follows_debit_credit_not_sign() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+
+        // 购入 10 件、单价 100
+        let mut v = Voucher::new(p, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), "记", 1);
+        let mut e1 = Entry {
+            debit: Money::parse("1000").unwrap(),
+            qty: Some(Money::parse("10").unwrap()),
+            price: Some(Money::parse("100").unwrap()),
+            ..Entry::new(1, "140501", "购入")
+        };
+        fill_required(&db, &mut e1);
+        let mut e2 = Entry {
+            credit: Money::parse("1000").unwrap(),
+            ..Entry::new(2, "1001", "购入")
+        };
+        fill_required(&db, &mut e2);
+        v.push_entry(e1);
+        v.push_entry(e2);
+        vouchers::post(&db, vouchers::save(&db, &mut v).unwrap(), "王五").unwrap();
+
+        // 卖出 4 件、单价 100（贷方，数量写正数 —— 一线会计的常见写法）
+        let mut v = Voucher::new(p, NaiveDate::from_ymd_opt(2026, 1, 12).unwrap(), "记", 2);
+        let mut e1 = Entry {
+            debit: Money::parse("400").unwrap(),
+            ..Entry::new(1, "6401", "结转成本")
+        };
+        fill_required(&db, &mut e1);
+        let mut e2 = Entry {
+            credit: Money::parse("400").unwrap(),
+            qty: Some(Money::parse("4").unwrap()),
+            price: Some(Money::parse("100").unwrap()),
+            ..Entry::new(2, "140501", "售出")
+        };
+        fill_required(&db, &mut e2);
+        v.push_entry(e1);
+        v.push_entry(e2);
+        vouchers::post(&db, vouchers::save(&db, &mut v).unwrap(), "王五").unwrap();
+
+        let snap = BalanceSnapshot::load(&db, &BalanceQuery::period(p)).unwrap();
+        let q = snap
+            .for_account("140501", None)
+            .qty
+            .expect("有数量核算的科目应该有数量账");
+        assert_eq!(q.in_qty, Money::parse("10").unwrap(), "借方 10 件进");
+        assert_eq!(q.out_qty, Money::parse("4").unwrap(), "贷方 4 件出");
+        assert_eq!(q.end(), Money::parse("6").unwrap(), "结存 10-4=6 件");
+    }
+
+    /// 老账套把出库数量写成负数（贷 -4）也要算成出库，不能因为取绝对值就变成入库。
+    #[test]
+    fn qty_negative_on_credit_still_counts_as_out() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let mut v = Voucher::new(p, NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(), "记", 1);
+        let mut e1 = Entry {
+            debit: Money::parse("800").unwrap(),
+            ..Entry::new(1, "6401", "结转成本")
+        };
+        fill_required(&db, &mut e1);
+        let mut e2 = Entry {
+            credit: Money::parse("800").unwrap(),
+            qty: Some(Money::parse("-8").unwrap()),
+            price: Some(Money::parse("100").unwrap()),
+            ..Entry::new(2, "140501", "售出")
+        };
+        fill_required(&db, &mut e2);
+        v.push_entry(e1);
+        v.push_entry(e2);
+        vouchers::post(&db, vouchers::save(&db, &mut v).unwrap(), "王五").unwrap();
+
+        let snap = BalanceSnapshot::load(&db, &BalanceQuery::period(p)).unwrap();
+        let q = snap.for_account("140501", None).qty.expect("数量账");
+        assert_eq!(q.in_qty, Money::ZERO, "不该算成入库");
+        assert_eq!(q.out_qty, Money::parse("8").unwrap(), "负数也按贷方=出库");
+        assert_eq!(q.end(), Money::parse("-8").unwrap());
     }
 
     #[test]

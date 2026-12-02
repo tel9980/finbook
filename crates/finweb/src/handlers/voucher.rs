@@ -326,6 +326,15 @@ pub(super) async fn save_voucher(
     }
     // 保存为「未记账」，核对无误后在界面点「记账」确认入账（无审核环节）
     v.status = VoucherStatus::Draft;
+
+    // 保存前先算一遍**提醒**（不拦保存）：数量录成负数、数量×单价与金额不符、
+    // 银行账户余额变负。这些内容桌面端一直会弹（voucher_edit.rs 里取
+    // `iss.warnings()`），网页端此前只 toast「已保存」，等于两端口径不一致。
+    //
+    // 为什么不拦：这些全是"看着可疑但商业上成立"的情形 —— 抹零、取整、红字更正、
+    // 手续续费先付后补。拦死会逼用户改数字去迎合软件，那才是把账做歪。
+    let warns = voucher_save_warnings(db, &v);
+
     let id = vouchers::save(db, &mut v)?;
     // 凭证已提交：日志失败不得把请求打成 500，否则客户端重试会多录一张凭证
     if let Err(e) = db.log(
@@ -336,7 +345,51 @@ pub(super) async fn save_voucher(
     ) {
         error!(voucher = id, error = %e, "写操作日志失败（凭证）");
     }
-    Ok(Json(json!({"id": id})))
+    Ok(Json(json!({"id": id, "warnings": warns})))
+}
+
+/// 保存凭证前算一遍软提醒（失败一律当"没有提醒"，绝不因为提醒算不出来就挡住保存）。
+///
+/// 与桌面端 `voucher_edit.rs` 同一套引擎函数，保证两端提示一致。
+fn voucher_save_warnings(db: &findb::Db, v: &Voucher) -> Vec<String> {
+    let chart = match findb::accounts::chart(db) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let opts = db.options();
+    let closed = findb::periods::closed_upto(db).ok().flatten();
+    let mut iss = fincore::engine::validate_voucher(
+        v,
+        &fincore::engine::ValidateCtx::new(&chart, &opts, closed),
+    );
+    // 银行/现金透支：必须带此前余额，单凭证校验看不出来
+    let mut codes: Vec<String> = v
+        .entries
+        .iter()
+        .filter(|e| !e.is_blank())
+        .filter(|e| {
+            chart
+                .get(&e.account_code)
+                .map(|a| a.is_bank || a.is_cash)
+                .unwrap_or(false)
+        })
+        .map(|e| e.account_code.clone())
+        .collect();
+    if !codes.is_empty() {
+        codes.sort();
+        codes.dedup();
+        let mut prior = std::collections::HashMap::new();
+        for code in &codes {
+            if let Ok(bal) =
+                findb::balances::BalanceSnapshot::prior_balance(db.conn(), code, v.period, v.id)
+            {
+                prior.insert(code.clone(), bal);
+            }
+        }
+        let extra = fincore::engine::cash_overdraft(v, &prior, false);
+        iss.merge(extra);
+    }
+    iss.warnings().cloned().collect()
 }
 
 /// 凭证作废 / 恢复（已结账期间拒绝；作废后不参与账簿汇总，可恢复）

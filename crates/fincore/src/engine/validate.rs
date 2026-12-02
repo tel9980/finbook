@@ -221,6 +221,24 @@ pub fn validate_entry(code: &str, e: &crate::voucher::Entry, ctx: &ValidateCtx, 
                 acct.code
             ));
         }
+        // 数量**只填绝对值**，方向由借贷方决定：借方=入库，贷方=出库。
+        //
+        // 曾经没有这条约定，于是同一个系统里三种写法并存：系统自己的业务凭证写
+        // 「贷方 + 正数」，老账套里有「贷方 + 负数」，用户凭直觉又爱填负数。
+        // 而余额表早先按 `qty.is_positive()` 判方向，把"贷方正数"当成了入库，
+        // 结存数量直接翻倍（金额是对的，所以极难发现）。
+        //
+        // 现在口径定死：数量是物理件数，永远为正；方向看这一行记在借方还是贷方。
+        // 负数只作兼容保留（老账套已落库的历史凭证），但录新凭证时提示一句。
+        if let Some(q) = e.qty {
+            if q.is_negative() {
+                iss.warn(format!(
+                    "第 {line} 行数量填了负数 {}。数量的方向由借贷方决定（借方=入库、贷方=出库），\
+                     请填正数；负数只用于兼容老账套的历史凭证",
+                    q.fmt_money()
+                ));
+            }
+        }
         // 数量 × 单价 vs 金额：**只提醒，不拦截**
         //
         // 抹零、取整、抹去角分、整单折扣，都会让"数量×单价"和实付金额差几块钱，
@@ -230,8 +248,12 @@ pub fn validate_entry(code: &str, e: &crate::voucher::Entry, ctx: &ValidateCtx, 
         //
         // 所以这里只做**提醒**：差额大于 1 分就提示一句，用户看一眼确认是抹零就过了。
         // 真正该拦的是"数量或单价压根没填"，那是上面那条硬错误。
+        //
+        // 用 `q.abs()` 而不是 `q`：数量是件数、方向由借贷方给，若拿带符号的负数
+        // 去乘，一张正常的出库行会算出"数量×单价 = -1000，与金额 1000 相差 -2000"
+        // 这种纯属自己制造出来的提醒，用户只会以为软件坏了。
         if let (Some(q), Some(p)) = (e.qty, e.price) {
-            let expect = (q * p.inner()).round2();
+            let expect = (q.abs() * p.inner()).round2();
             let actual = e.amount();
             let diff = (expect - actual).round2();
             if diff.abs() > Money::parse("0.01").unwrap() {
@@ -280,6 +302,16 @@ pub fn validate_entry(code: &str, e: &crate::voucher::Entry, ctx: &ValidateCtx, 
             // 有默认值，不强制
         }
     }
+
+    // 银行存款/现金的贷方余额，这里**故意不判**。
+    //
+    // 单张凭证看不到"这张之前账户上还有多少钱"，任何只看本行的判据都会把
+    // 正常的付款（比如付货款、付房租）全部报成"可能出现负数余额"——
+    // 一按保存就弹两条提醒，用户很快就会学会无视提醒，那比不提醒更糟。
+    //
+    // 真正的判断在 `cash_overdraft`：由 `vouchers::save` 先取该户此前余额
+    // （`BalanceSnapshot::prior_balance`）再算"余额 + 本张净额"，只有真的会
+    // 变负才提醒。同一件事只在一处判，避免两套口径互相打架。
 }
 
 /// 记账前校验（无审核环节：未记账凭证核对无误后直接记账）
@@ -328,6 +360,63 @@ pub fn validate_void(v: &Voucher) -> Issues {
     let mut iss = Issues::new();
     if v.status == VoucherStatus::Posted {
         iss.push("已记账的凭证不能作废，请先反记账");
+    }
+    iss
+}
+
+/// 银行存款/现金科目的**透支**检查（带历史余额）
+///
+/// [`validate_for_save`] 只能看单张凭证，判不出"这张凭证之前账户上还有多少钱"。
+/// 这个函数由仓储层在保存时调用，把该明细科目**已落库的期末余额**（同期间、
+/// 已记账凭证，不含本张）与本张凭证的净额加起来，若为负就是透支。
+///
+/// 判据刻意宽松，只拦得住"真会变成负数"的情形：
+/// - 只查 `is_bank` / `is_cash` 且**有余额余额方向为借方**（资产类）的科目；
+/// - `prior + net >= 0` 一律放行 —— 手续费先付后补、月内周转都很常见；
+/// - 只报**硬错误**（`Issues::push`）在"余额明确变负"时，其余为提醒。
+///
+/// 为什么默认只提醒不拦截：银行手续费、利息、代扣款可能先发生、后补款；老账套
+/// 补录期初也可能一时为负。拦死会让人无法录账，而提醒足够让会计回头核对。
+/// 若账套参数 `strict_cash` 打开，则把提醒升级为错误（见 `fincore::BookOptions`）。
+pub fn cash_overdraft(
+    v: &Voucher,
+    prior: &std::collections::HashMap<String, Money>,
+    strict: bool,
+) -> Issues {
+    let mut iss = Issues::new();
+    // 只对本张凭证涉及的银行/现金明细科目算一次净额
+    let mut net: std::collections::HashMap<&str, Money> = std::collections::HashMap::new();
+    for e in &v.entries {
+        if e.is_blank() {
+            continue;
+        }
+        let n = net.entry(e.account_code.as_str()).or_insert(Money::ZERO);
+        *n = *n + e.debit - e.credit;
+    }
+    // 稳定顺序：HashMap 迭代顺序随机，报错文案会忽左忽右
+    let mut codes: Vec<&&str> = net.keys().collect();
+    codes.sort();
+    for code in codes {
+        let delta = net[*code];
+        if !delta.is_negative() {
+            continue;
+        }
+        let before = prior.get(*code).copied().unwrap_or(Money::ZERO);
+        let after = before + delta;
+        if after.is_negative() {
+            let msg = format!(
+                "科目 {code} 本张凭证净付出 {}，加上此前余额 {} 会变成 {}。\
+                 银行/现金账户不会有负数余额，多半是漏记一笔收款，或这笔支出应记到别的账户",
+                delta.abs().fmt_money(),
+                before.fmt_money(),
+                after.fmt_money()
+            );
+            if strict {
+                iss.push(msg);
+            } else {
+                iss.warn(msg);
+            }
+        }
     }
     iss
 }
@@ -483,5 +572,67 @@ mod tests {
         v.date = chrono::NaiveDate::from_ymd_opt(2026, 2, 3).unwrap();
         let iss = validate_voucher(&v, &ctx);
         assert!(iss.iter().any(|s| s.contains("不一致")));
+    }
+
+    /// 透支判定：此前余额 5000、本张再付 8000 → 会变成 -3000，必须报出来
+    ///
+    /// 这条逻辑之所以单独放在引擎里（而不是凭单校验里），是因为它需要
+    /// 「此前余额」这个落库才有的前提，凭单校验单看一张凭证是不知道的。
+    #[test]
+    fn overdraft_is_reported_when_prior_balance_is_short() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        let mut v = Voucher::new(Period::new(2026, 1).unwrap(), d, "记", 3);
+        v.push_entry(Entry {
+            debit: Money::parse("8000").unwrap(),
+            ..Entry::new(1, "6001", "付房租")
+        });
+        v.push_entry(Entry {
+            credit: Money::parse("8000").unwrap(),
+            ..Entry::new(2, "100201", "付房租")
+        });
+        let mut prior = std::collections::HashMap::new();
+        prior.insert("100201".to_string(), Money::parse("5000").unwrap());
+
+        let iss = cash_overdraft(&v, &prior, false);
+        assert!(
+            iss.warnings().any(|s| s.contains("负数余额")),
+            "余额不足必须提示：{:?}",
+            iss.warnings().collect::<Vec<_>>()
+        );
+        assert!(iss.is_empty(), "默认只提醒不拦");
+        assert_eq!(iss.warn_len(), 1, "应有一条提醒");
+
+        // strict：同一份数据变成硬错误
+        let hard = cash_overdraft(&v, &prior, true);
+        assert!(
+            hard.iter().any(|s| s.contains("负数余额")),
+            "强控时同一条要进错误列表：{:?}",
+            hard.iter().collect::<Vec<_>>()
+        );
+        assert!(!hard.is_empty(), "强控模式下必须拦住");
+    }
+
+    /// 余额够时不能误报：此前 50000、本次付 8000，还剩 42000
+    #[test]
+    fn no_overdraft_when_prior_balance_is_enough() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        let mut v = Voucher::new(Period::new(2026, 1).unwrap(), d, "记", 4);
+        v.push_entry(Entry {
+            debit: Money::parse("8000").unwrap(),
+            ..Entry::new(1, "6001", "付房租")
+        });
+        v.push_entry(Entry {
+            credit: Money::parse("8000").unwrap(),
+            ..Entry::new(2, "100201", "付房租")
+        });
+        let mut prior = std::collections::HashMap::new();
+        prior.insert("100201".to_string(), Money::parse("50000").unwrap());
+
+        let iss = cash_overdraft(&v, &prior, false);
+        assert!(
+            iss.all().is_empty(),
+            "余额够不该有任何提示：{:?}",
+            iss.all()
+        );
     }
 }

@@ -1246,6 +1246,7 @@ mod reversible_tests {
             require_audit: false,
             voucher_words: fincore::chart::default_voucher_words(),
             print: Default::default(),
+            strict_cash: String::new(),
         };
         findb::Db::create(&path, &opts).expect("建测试账套")
     }

@@ -3344,6 +3344,48 @@ const MUT = [
     to: "        if false {",
     cmd: ["test", "-p", "findb", "--lib", "invoice_import::tests::ofd_both_sides_are_company_warns"],
   },
+  {
+    name: "403 数量方向只按正负判（贷方填正数的出库被记成入库，库存翻倍而金额对）",
+    file: "crates/findb/src/balances.rs",
+    from: "                    let on_debit = d >= c;",
+    to: "                    let on_debit = qty.is_positive();",
+    cmd: ["test", "-p", "findb", "--lib", "balances::tests::qty_direction_follows_debit_credit_not_sign"],
+  },
+  {
+    name: "404 数量不取绝对值（老账套把出库写成贷方负数，出库量变成负数抵掉入库）",
+    file: "crates/findb/src/balances.rs",
+    from: "                    let mag = qty.abs();",
+    to: "                    let mag = qty;",
+    cmd: ["test", "-p", "findb", "--lib", "balances::tests::qty_negative_on_credit_still_counts_as_out"],
+  },
+  {
+    name: "405 货币资金只取借方（有贷方余额的银行户被吞掉，首页和资产负债表对不上）",
+    file: "crates/findb/src/advanced.rs",
+    from: "    let cash = cash_debit - cash_credit;",
+    to: "    let cash = cash_debit;",
+    cmd: ["test", "-p", "findb", "--lib", "advanced::tests::cash_is_net_of_credit_balances"],
+  },
+  {
+    name: "406 增值税申报不看账上销项税（只做了账没录发票时，照表申报会少报销项）",
+    file: "crates/findb/src/taxdecl.rs",
+    from: '            snap.for_account("22210102", None).credit.round2(),',
+    to: "            Money::ZERO,",
+    cmd: ["test", "-p", "findb", "--lib", "taxdecl::tests::book_side_tax_is_reported_and_warned_when_invoices_are_missing"],
+  },
+  {
+    name: "407 银行户余额透支不拦（账面出现负数银行存款，对账单上永远不会有的数）",
+    file: "crates/fincore/src/engine/validate.rs",
+    from: "        if after.is_negative() {",
+    to: "        if false {",
+    cmd: ["test", "-p", "fincore", "--lib", "engine::validate::tests::overdraft_is_reported_when_prior_balance_is_short"],
+  },
+  {
+    name: "408 批次成本表只统计有批次号的流水（不分批的小企业整表全红，全额差异当成账实不符）",
+    file: "crates/findb/src/inventory2.rs",
+    from: '        .prepare("SELECT item, batch_no, qty, amount FROM stock_move")?;',
+    to: '        .prepare("SELECT item, batch_no, qty, amount FROM stock_move WHERE batch_no <> \'\'")?;',
+    cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::batch_cost_counts_moves_without_batch_no"],
+  },
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */

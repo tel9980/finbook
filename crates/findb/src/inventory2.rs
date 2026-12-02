@@ -607,18 +607,24 @@ pub struct BatchCostTotal {
     pub diff: Money,
 }
 
-/// 批次成本勾稽：批次层价值（建账以来全部流水按 item+batch 聚合，金额=计价引擎结算后）
+/// 批次成本勾稽：流水层价值（建账以来全部流水按 item+batch 聚合，金额=计价引擎结算后）
 /// vs 存货辅助账期末余额（aux end，kind=Item，期初取极早期）。**口径声明**：两侧期间起点
-/// 不同（批次侧不含期初手工建账前历史、账面侧含期初），差异本身即定位信号
+/// 不同（流水侧不含期初手工建账前历史、账面侧含期初），差异本身即定位信号
 /// （期初未建批次、辅助手工调整、未结算流水等）。
+///
+/// **不启用批次管理的账套也要能看**：早期实现只统计 `batch_no <> ''` 的行，于是
+/// 整个公司不分批时（多数小企业如此）合计数恒为 0、账面却有余额，整表全红显示
+/// 「全额差异」—— 把「没用批次」误报成「账实不符」。现在全部流水都计入，
+/// 未分批的部分在明细里标成「（未分批）」。
 pub fn batch_cost_report(
     db: &Db,
     to: Period,
 ) -> DbResult<(Vec<BatchCostDetail>, Vec<BatchCostTotal>)> {
-    // 批次侧：逐行取文本内存聚合（与 batch_balance 同模式，避免 SUM 类型亲和问题）
+    // 流水侧：逐行取文本内存聚合（与 batch_balance 同模式，避免 SUM 类型亲和问题）
+    // 不加 `batch_no <> ''`：不分批的流水同样要进合计，否则小企业看到的是全额差异
     let mut st = db
         .conn()
-        .prepare("SELECT item, batch_no, qty, amount FROM stock_move WHERE batch_no <> ''")?;
+        .prepare("SELECT item, batch_no, qty, amount FROM stock_move")?;
     let raw: Vec<(String, String, String, String)> = st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -633,7 +639,12 @@ pub fn batch_cost_report(
         .iter()
         .map(|((item, bn), (q, a))| BatchCostDetail {
             item: item.clone(),
-            batch_no: bn.clone(),
+            // 空批次号代表「这个物料没分批管理」，明细里标出来，别显示成一片空白
+            batch_no: if bn.is_empty() {
+                "（未分批）".to_string()
+            } else {
+                bn.clone()
+            },
             qty: *q,
             amount: *a,
         })
@@ -913,6 +924,48 @@ pub fn item_master(db: &Db) -> DbResult<Vec<ItemMasterRow>> {
 mod tests {
     use super::*;
     use crate::tests::mem;
+
+    /// 不分批的流水也要进批次成本勾稽。
+    ///
+    /// 早期实现只统计 `batch_no <> ''` 的行。绝大多数小企业根本不用批次管理，
+    /// 于是合计数恒为 0、账面却有余额，整张表一片红显示"全额差异"——
+    /// 把"这个客户没用批次"误报成"账实不符"，看的人只会以为系统算错了。
+    #[test]
+    fn batch_cost_counts_moves_without_batch_no() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        use crate::business::{stock_insert, StockKind, StockMove};
+        stock_insert(
+            &db,
+            &StockMove {
+                id: 0,
+                period: p,
+                biz_date: d,
+                kind: StockKind::Purchase,
+                item: "NB01".into(),
+                warehouse: "主仓".into(),
+                batch_no: String::new(),
+                qty: m("10"),
+                price: m("50"),
+                amount: m("500"),
+                voucher_id: None,
+                memo: String::new(),
+            },
+        )
+        .unwrap();
+
+        let (detail, totals) = batch_cost_report(&db, p).unwrap();
+        let row = detail
+            .iter()
+            .find(|d| d.item == "NB01")
+            .expect("不分批的流水也要出现在明细里");
+        assert_eq!(row.batch_no, "（未分批）", "空批次号要标出来");
+        assert_eq!(row.qty, m("10"));
+        let t = totals.iter().find(|t| t.item == "NB01").unwrap();
+        assert_eq!(t.qty, m("10"), "合计数量不能是 0");
+        assert_eq!(t.amount, m("500"));
+    }
 
     #[test]
     fn serial_flow() {

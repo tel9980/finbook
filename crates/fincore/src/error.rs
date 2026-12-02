@@ -116,6 +116,14 @@ impl Issues {
     pub fn warnings(&self) -> std::slice::Iter<'_, String> {
         self.warns.iter()
     }
+    /// 把另一组的错误与提醒并入本组（顺序：先原错误+新错误，再原提醒+新提醒）。
+    ///
+    /// 用于"单凭证校验"与"需要跨表取数的校验"（如银行透支要读历史余额）
+    /// 分两次算、再合成一份结果的情形。
+    pub fn merge(&mut self, other: Issues) {
+        self.errs.extend(other.errs);
+        self.warns.extend(other.warns);
+    }
     /// 错误 + 提醒，按"先错误后提醒"的顺序合并（给用户看的完整列表）
     pub fn all(&self) -> Vec<&str> {
         self.errs

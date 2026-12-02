@@ -903,7 +903,13 @@ async function openVoucherEditor(id, seedEntries) {
     };
     if (!payload.entries.some((e) => e.account_code)) { toast("请至少选择一条科目", "err"); return; }
     try {
-      await api("/vouchers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const saved = await api("/vouchers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      // 后端会带回「提醒」（数量录成负数、数量×单价与金额对不上、银行账户余额变负）。
+      // 这些不拦保存，但必须让录账的人看见 —— 桌面端一直会弹，网页端此前只报「已保存」。
+      // 用 warn 而不是 err：它们不影响账目已成功落库这个事实。
+      if (saved && Array.isArray(saved.warnings) && saved.warnings.length) {
+        toast(saved.warnings.join("；"), "warn");
+      }
       if (keepOpen) {
         toast("已保存，继续录入下一张", "ok");
         closeModal();

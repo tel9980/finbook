@@ -753,6 +753,13 @@ pub struct BookOptions {
     /// 旧账套没有该字段时用默认值（`#[serde(default)]`），不追溯改存量行为。
     #[serde(default)]
     pub print: crate::print::PrintOptions,
+    /// 银行/现金账户透支：off/空=只提醒（默认）、strong=余额变负时拒绝保存。
+    ///
+    /// 判据是「该明细科目此前余额 + 本张凭证净额 < 0」——存折上不会有负数余额，
+    /// 出现负数几乎一定是漏记了一笔收款，或者这笔支出记错了账户。默认只提醒，
+    /// 因为手续费先付后补、老账套补期初都可能一时为负，拦死会让人录不进账。
+    #[serde(default)]
+    pub strict_cash: String,
     /// 凭证字号方案
     pub voucher_words: Vec<String>,
 }
@@ -815,6 +822,7 @@ impl Default for BookOptions {
             ar_aging_start: "ship".to_string(),
             prepay_gate: String::new(),
             print: crate::print::PrintOptions::default(),
+            strict_cash: String::new(),
             voucher_words: vec!["记".to_string()],
         }
     }

@@ -2788,7 +2788,8 @@ pub fn financial_analysis(
 /// - 应收 = `1122` 下各末级科目的**净借方余额**（未核销部分），不含预收
 /// - 应付 = `2202` 下各末级科目的**净贷方余额**，不含预付
 /// - 预收 / 预付：同一批科目里方向相反的部分（贷方余额的应收、借方余额的应付）
-/// - 现金 = `1001` 库存现金 + `1002` 银行存款 的借方余额
+/// - 现金 = `1001` 库存现金 + `1002` 银行存款 + `1012` 其他货币资金，**带符号轧差**
+///   （只取借方会把贷方余额的银行户吞掉，导致首页与报表对不上）
 ///
 /// 走科目余额而不是走核销台账，是因为**没做核销的账也要能看到欠款**。
 /// 小厂大量凭证录完从不核销，只认核销的话首页会显示"没人欠我钱"——
@@ -2859,7 +2860,15 @@ pub fn money_position(
 
     let (ar_debit, ar_credit) = collect(&["1122"]);
     let (ap_debit, ap_credit) = collect(&["2202"]);
-    let (cash_debit, _) = collect(&["1001", "1002"]);
+    // 货币资金必须**带符号轧差**，不能只取借方。
+    //
+    // 历史教训：这里曾写 `let (cash_debit, _) = collect(...)`，把贷方余额直接丢掉。
+    // 于是一个建行户被付成贷方 8000 的账套，首页显示货币资金 35000，
+    // 而资产负债表 / 现金流量表 / 简报都是 27000 —— 同一套账四个页面两个数，
+    // 用户根本无从判断哪个对。现金类科目贷方余额本身是异常（见 validate 的提醒），
+    // 但异常必须**一致地**露出来，而不是在一个页面上被悄悄吞掉。
+    let (cash_debit, cash_credit) = collect(&["1001", "1002", "1012"]);
+    let cash = cash_debit - cash_credit;
 
     // 毛额：把每个往来单位的借方、贷方分开累加，不做轧差。
     // 为什么两个数都要给：净额回答"实际能收回/要付出多少"，
@@ -3157,7 +3166,7 @@ pub fn money_position(
         payable: ap_credit,
         advance_in: ar_credit,
         advance_out: ap_debit,
-        cash: cash_debit,
+        cash,
         receivable_gross: ar_gross,
         payable_gross: ap_gross,
         top_customers,
@@ -3208,6 +3217,35 @@ mod tests {
         }
         let id = crate::vouchers::save(db, &mut v).unwrap();
         crate::vouchers::post(db, id, "p").unwrap();
+    }
+
+    /// 货币资金必须是带符号轧差，不能只取借方。
+    ///
+    /// 曾经这里是 `collect(&["1001","1002"])` 只拿借方，另一个银行户是贷方
+    /// 余额（比如透支、或者只记了付款没记收款）时那笔负数就被整个吞掉：
+    /// 首页显示现金 35000，资产负债表货币资金却是 27000，两个数对不上，
+    /// 而看报表的人根本不知道哪个是真的。
+    #[test]
+    fn cash_is_net_of_credit_balances() {
+        let db = tmpdb("cash_net");
+        let p = Period::new(2026, 1).unwrap();
+        // 100201 有 35000
+        post(
+            &db,
+            p,
+            1,
+            &[("100201", "35000", "0"), ("600101", "0", "35000")],
+        );
+        // 100202 付出去 8000，变成贷方余额 -8000
+        post(
+            &db,
+            p,
+            2,
+            &[("660209", "8000", "0"), ("100202", "0", "8000")],
+        );
+
+        let pos = money_position(&db, p, p.last_day(), None).unwrap();
+        assert_eq!(pos.cash, m("27000"), "35000 减 8000 才是真实现金");
     }
 
     /// 首页「钱花哪了 Top3」用的 `cost_drivers_of` 必须与

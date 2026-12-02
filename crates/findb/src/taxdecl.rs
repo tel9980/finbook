@@ -287,6 +287,15 @@ pub struct VatMainForm {
     pub input_tax: Money,
     /// 应纳税额 = 销项 - 进项
     pub payable: Money,
+    /// **账上 22210102 销项税额本期贷方发生额**（凭证口径，与票面口径对照用）
+    ///
+    /// 与 `output_tax`（票面口径）分开给，**不合并**：合并会把「既开票又记账」的
+    /// 企业算成两倍销项。它存在的意义是让会计一眼看出「账上记了税、票没录」这种
+    /// 情况——原来申报表只读发票表，只做账不开票的企业拿到的是全 0 的表，
+    /// 照着报就是漏报。
+    pub book_output_tax: Money,
+    /// **账上 22210101 进项税额本期借方发生额**（凭证口径）
+    pub book_input_tax: Money,
     /// 未开票销售额（**程序不算，留表上人工填**）
     pub unbilled_sales: Money,
     /// 未开票收入销项税额（人工填）
@@ -437,6 +446,24 @@ pub fn vat_main_form(db: &Db, period: fincore::Period) -> DbResult<VatMainForm> 
     let input_tax = details_in.tax_total;
     let payable = output_tax - input_tax;
 
+    // 账上（凭证）口径的销项 / 进项，用来和票面口径对照。
+    //
+    // 为什么必须取这一份：申报表原来**只读 invoice 表**。只做账不开票（或开票在
+    // 别的系统）的企业，账上 22210102 挂着 20000 销项税，申报表却报 0 —— 照着报
+    // 就是漏报，而表面上这张表「干干净净、没有一个警告」，最危险。
+    // 反过来，票录了但凭证没记，也会让账面与申报表长期分叉而无人察觉。
+    //
+    // 只做**对照与提示**，不用它替换票面数：申报表法定口径是开票额（销项）与
+    // 认证额（进项），把账面数顶上去就变成「按会计口径申报」，那是另一回事。
+    let (book_out, book_in) = {
+        use crate::balances::{BalanceQuery, BalanceSnapshot};
+        let snap = BalanceSnapshot::load(db, &BalanceQuery::period(period).with_posted_only(true))?;
+        (
+            snap.for_account("22210102", None).credit.round2(),
+            snap.for_account("22210101", None).debit.round2(),
+        )
+    };
+
     let city_rate = opts.city_tax_rate();
     // 附加税费按**分**取整（round2），不能保留乘出来的小数位。
     //
@@ -472,6 +499,30 @@ pub fn vat_main_form(db: &Db, period: fincore::Period) -> DbResult<VatMainForm> 
             "本期没有销项发票。**未开票收入不自动并入销项**——视同销售等情形请在下方手工填入"
                 .to_string(),
         );
+    }
+    // 账面与票面的销项对照：一方有、一方没有，就是漏报或漏记。
+    //
+    // 只在「两边都有数且不一致」或「票面为 0 但账面有」时提示；账面为 0 而票面有
+    // 是正常情况（当期开票、凭证还没做），不打扰。
+    if book_out > Money::ZERO && book_out.round2() != output_tax.round2() {
+        warnings.push(format!(
+            "账上 22210102 销项税额本期贷方 {}，票面口径销项 {}，差 {}。\
+             常见原因：只做了账没录发票（照本表申报会**少报销项**）、\
+             或发票录成了「待认证」以外的状态、或开了票但税记进了别的科目。\
+             请先核对再申报",
+            book_out.fmt_money(),
+            output_tax.fmt_money(),
+            (book_out - output_tax).round2().fmt_money()
+        ));
+    }
+    if book_in > Money::ZERO && book_in.round2() != input_tax.round2() {
+        warnings.push(format!(
+            "账上 22210101 进项税额本期借方 {}，已认证票面进项 {}，差 {}。\
+             常见原因：票录了但凭证没记（**多抵扣**风险），或凭证记了但票没认证（少抵扣）",
+            book_in.fmt_money(),
+            input_tax.fmt_money(),
+            (book_in - input_tax).round2().fmt_money()
+        ));
     }
     if !sales_unknown.is_zero() || !unknown_tax.is_zero() {
         let rates: Vec<&str> = details_out
@@ -520,6 +571,8 @@ pub fn vat_main_form(db: &Db, period: fincore::Period) -> DbResult<VatMainForm> 
         output_tax,
         input_tax,
         payable,
+        book_output_tax: book_out,
+        book_input_tax: book_in,
         // 未开票收入与销项留空由人工填（见上方「不自动算」的理由）
         unbilled_sales: Money::ZERO,
         unbilled_tax: Money::ZERO,
@@ -900,6 +953,46 @@ mod tests {
             sum.to_string(),
             b.tax.to_string(),
             "明细税额之和必须等于档位汇总（回答「这个数由哪几张票构成」）"
+        );
+    }
+
+    /// 只做了账、没录发票时，申报表必须自己报警。
+    ///
+    /// 小企业的常态是「凭证有人记，进项票忘了登」。申报表只算票面的话，
+    /// 销项会凭空少一块，照这个数报出去就是少缴税；这个对照列存在的意义
+    /// 就是让会计在申报前看见「账上记了 1300，票上只有 0」。
+    #[test]
+    fn book_side_tax_is_reported_and_warned_when_invoices_are_missing() {
+        let db = mem();
+        let p = fincore::Period::new(2026, 1).unwrap();
+        // 账上做了一笔销项：应收客户、收入、销项税 1300
+        let mut v = fincore::voucher::Voucher::new(
+            p,
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+            "记",
+            1,
+        );
+        let mut e1 = fincore::voucher::Entry::new(1, "112201", "赊销");
+        e1.debit = Money::parse("11300").unwrap();
+        e1.aux.customer = Some("C01".into());
+        let mut e2 = fincore::voucher::Entry::new(2, "600101", "收入");
+        e2.credit = Money::parse("10000").unwrap();
+        let mut e3 = fincore::voucher::Entry::new(3, "22210102", "销项税额");
+        e3.credit = Money::parse("1300").unwrap();
+        v.push_entry(e1);
+        v.push_entry(e2);
+        v.push_entry(e3);
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, id, "会计").unwrap();
+
+        // 一张销项票都没录
+        let f = vat_main_form(&db, p).unwrap();
+        assert_eq!(f.book_output_tax, Money::parse("1300").unwrap(), "账面销项");
+        assert_eq!(f.output_tax, Money::ZERO, "票面销项");
+        assert!(
+            f.warnings.iter().any(|w| w.contains("少报销项")),
+            "账上有票上没有时必须提示少申报：{:?}",
+            f.warnings
         );
     }
 

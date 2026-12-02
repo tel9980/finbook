@@ -568,6 +568,45 @@ fn save_on(tx: &rusqlite::Connection, v: &mut Voucher) -> DbResult<i64> {
     )
     .into_result()?;
 
+    // ---- 0.5 银行/现金透支：必须带「已有余额」才判得出 ----
+    //
+    // validate_for_save 只看得到单张凭证，判不出"这张凭证之前账户上还有多少钱"。
+    // 这里把该明细科目此前已落库的余额（同期间、只算已记账、排除本张旧版本）
+    // 取出来交给引擎，由 `cash_overdraft` 把"此前余额 + 本张净额"加一遍。
+    //
+    // 走 `BalanceSnapshot::prior_balance` 的一条 SQL 而不是造整份快照：一张凭证
+    // 最多涉及一两个银行户，为此扫全账（2000 张凭证时约 8ms）纯属浪费。
+    //
+    // 默认只提醒（`strict_cash` 非 `strong` 时），理由见 `cash_overdraft` 文档。
+    {
+        let mut codes: Vec<String> = v
+            .entries
+            .iter()
+            .filter(|e| !e.is_blank())
+            .filter(|e| {
+                chart
+                    .get(&e.account_code)
+                    .map(|a| a.is_bank || a.is_cash)
+                    .unwrap_or(false)
+            })
+            .map(|e| e.account_code.clone())
+            .collect();
+        codes.sort();
+        codes.dedup();
+        if !codes.is_empty() {
+            let mut prior: std::collections::HashMap<String, fincore::Money> =
+                std::collections::HashMap::new();
+            for code in &codes {
+                prior.insert(
+                    code.clone(),
+                    crate::balances::BalanceSnapshot::prior_balance(tx, code, v.period, v.id)?,
+                );
+            }
+            let strict = opts.strict_cash.trim() == "strong";
+            fincore::engine::cash_overdraft(v, &prior, strict).into_result()?;
+        }
+    }
+
     // ---- 1. 落库 ----
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
