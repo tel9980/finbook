@@ -599,7 +599,7 @@ function openCountEditor(warehouse, reload) {
   const mask = modal(`<h3>新建盘点单</h3>
     <div class="toolbar">
       <label>日期 <input type="date" id="cn-date" value="${today()}" /></label>
-      <label>仓库 <input id="cn-wh" value="${esc(warehouse)}" style="width:110px" placeholder="空 = 全部仓库" /></label>
+      <label>仓库 <input id="cn-wh" value="${esc(warehouse)}" style="width:110px" placeholder="空 = 默认仓" /></label>
       <label>备注 <input id="cn-memo" style="width:150px" /></label>
     </div>
     <table class="grid" id="cn-tbl"><thead><tr><th>存货编码 *</th><th>批次号</th><th>实盘数量 *</th><th>备注</th><th></th></tr></thead><tbody></tbody></table>

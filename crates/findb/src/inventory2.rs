@@ -171,11 +171,18 @@ pub fn inv_aging(db: &Db, upto: Period) -> DbResult<Vec<InvAging>> {
         if st.qty.is_zero() {
             continue;
         }
-        let last_in: Option<String> = db.conn().query_row(
-            "SELECT biz_date FROM stock_move WHERE item=?1 AND qty>0 ORDER BY biz_date DESC LIMIT 1",
-            [&item],
-            |r| r.get(0),
-        ).optional()?;
+        // 最后一次入库必须截到查询期间为止：不加 period 条件时，选 2026-01
+        // 会把 2026-03 的进货当成「上次进货」，账龄天数凭空变短甚至为 0，
+        // 而结存数量与金额是按 upto 截断的 —— 同一行里两个口径对不上。
+        let last_in: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT biz_date FROM stock_move WHERE item=?1 AND qty>0 AND period<=?2 \
+             ORDER BY biz_date DESC LIMIT 1",
+                rusqlite::params![item, upto.ymm()],
+                |r| r.get(0),
+            )
+            .optional()?;
         let days = match &last_in {
             Some(d) => {
                 let d = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or(today);
@@ -931,6 +938,51 @@ pub fn item_master(db: &Db) -> DbResult<Vec<ItemMasterRow>> {
 mod tests {
     use super::*;
     use crate::tests::mem;
+
+    /// 账龄的"上次进货日期"必须按查询期间截断。
+    ///
+    /// 回归背景：结存数量与金额是按 `upto` 截断的，但 last_in 那条 SQL
+    /// 没有 period 条件 → 查 2026-01 会把 2026-03 的进货当成"上次进货"，
+    /// 账龄天数凭空变短，同一行里两个口径对不上。
+    #[test]
+    fn inv_aging_last_in_is_bounded_by_period() {
+        let db = mem();
+        let p1 = Period::new(2026, 1).unwrap();
+        let p3 = Period::new(2026, 3).unwrap();
+        use crate::business::{stock_insert, StockKind, StockMove};
+        let mv = |period, date, qty: &str| StockMove {
+            id: 0,
+            period,
+            biz_date: date,
+            kind: StockKind::Purchase,
+            item: "AG01".into(),
+            warehouse: String::new(),
+            batch_no: String::new(),
+            qty: Money::parse(qty).unwrap(),
+            price: Money::parse("10").unwrap(),
+            amount: (Money::parse(qty).unwrap() * Money::parse("10").unwrap()).round2(),
+            voucher_id: None,
+            memo: String::new(),
+        };
+        stock_insert(
+            &db,
+            &mv(p1, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), "10"),
+        )
+        .unwrap();
+        stock_insert(
+            &db,
+            &mv(p3, NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(), "10"),
+        )
+        .unwrap();
+        let jan = inv_aging(&db, p1).unwrap();
+        let row = jan.iter().find(|r| r.item == "AG01").unwrap();
+        assert_eq!(
+            row.last_in.as_deref(),
+            Some("2026-01-05"),
+            "查 1 月不能把 3 月的进货当上次进货，实际 {:?}",
+            row.last_in
+        );
+    }
 
     /// 批次勾稽必须按期间截断：之前流水侧是全表扫，选 2026-01 会把 2026-12
     /// 的出入库也算进来，差异列全是假的。实测过四个期间返回完全一样的数据。

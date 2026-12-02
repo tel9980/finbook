@@ -156,14 +156,34 @@ pub fn count_create(
     if lines.is_empty() {
         return Err(fincore::FinError::msg("盘点单至少一行存货").into());
     }
+    // 仓库要分两件事看：
+    // - **快照口径**沿用原样：「空 = 全部仓库合计」（前端仓库框一直是这么提示的）
+    // - **落库口径**必须是真实编码：空串写进 `stock_move.warehouse` 之后，
+    //   「分仓结存」会把它显示成一个叫「默认仓」的假仓库，与真正的「01 主仓」
+    //   分成两行；盘点单自己存的 warehouse 也是空串，事后说不清盘的是哪个仓。
+    let snapshot_wh = warehouse;
+    let warehouse = &crate::warehouse::resolve(db, warehouse)?;
+    // 实盘数量不能是负数：盘点是「数出来有多少」，数出来最少是 0。
+    // 负数不是盘点结果，是录错了（或把盘亏数量理解成了「要减多少」）。
+    // 放过去会直接造出负库存，而盘点是最容易绕过其它守卫的入口。
+    for (item, _, count_qty, _) in lines {
+        if count_qty.is_negative() {
+            return Err(fincore::FinError::msg(format!(
+                "存货 {item} 的实盘数量填了负数 {count_qty}。\
+                 盘点填的是「实际数出多少」，最少是 0；\
+                 要盘亏请填实际数量（例如账面 10、实盘 8 → 填 8）"
+            ))
+            .into());
+        }
+    }
     // 先快照账面（事务外读，随后写入同一事务——时点一致）；批次行按流水净额快照
     let snaps: Vec<(String, String, Money, Money, String)> = lines
         .iter()
         .map(|(item, batch_no, count_qty, lmemo)| {
             let book = if batch_no.trim().is_empty() {
-                book_qty(db, item, warehouse)?
+                book_qty(db, item, snapshot_wh)?
             } else {
-                batch_book_qty(db, item, batch_no.trim(), warehouse)?
+                batch_book_qty(db, item, batch_no.trim(), snapshot_wh)?
             };
             Ok((
                 item.clone(),
@@ -419,6 +439,67 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// 实盘数量填负数必须拒。
+    ///
+    /// 回归背景：实盘数量直接当差异算，负数会被当成「再减一批」，
+    /// 落成 `other_out qty=-150`，账面 95 直接盘成 -50 —— 盘点是最容易
+    /// 绕过负库存守卫的入口（强控开着也拦不住）。盘点填的是「数出多少」，
+    /// 数出来最少是 0，负数一定是录错了。
+    #[test]
+    fn count_create_rejects_negative_counted_qty() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        seed_stock(&db, "P001", m("20"), m("10"));
+        let e = count_create(
+            &db,
+            p,
+            d(2026, 1, 10),
+            "01",
+            "负数盘点",
+            &[("P001".to_string(), String::new(), m("-50"), String::new())],
+            "测试员",
+        )
+        .unwrap_err();
+        let msg = format!("{e:?}");
+        assert!(msg.contains("实盘数量填了负数"), "实际 {msg}");
+        assert!(msg.contains("P001"), "要点名是哪个物料，实际 {msg}");
+    }
+
+    /// 盘点单的仓库要落成真实编码，不能把空串写进流水。
+    #[test]
+    fn count_create_resolves_blank_warehouse_on_stock_moves() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        seed_stock(&db, "P002", m("20"), m("10"));
+        let (id, _) = count_create(
+            &db,
+            p,
+            d(2026, 1, 10),
+            "",
+            "空仓盘点",
+            &[("P002".to_string(), String::new(), m("15"), String::new())],
+            "测试员",
+        )
+        .unwrap();
+        count_apply(&db, id, "测试员").unwrap();
+        let wh: String = db
+            .conn()
+            .query_row(
+                "SELECT warehouse FROM stock_move WHERE item='P002' AND kind='other_out'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!wh.trim().is_empty(), "盘点流水仓库不能是空串，实际 {wh:?}");
+        assert!(
+            crate::warehouse::list(&db)
+                .unwrap()
+                .iter()
+                .any(|w| w.code == wh),
+            "落库仓库 {wh:?} 必须是仓库档案里真实存在的编码"
+        );
     }
 
     #[test]

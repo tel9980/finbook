@@ -297,6 +297,11 @@ pub fn stock_adjust_full(
     if qty.is_zero() && amount.is_zero() {
         return Err(fincore::FinError::msg("调整数量与金额不能同时为 0").into());
     }
+    // 仓库必须解析成真实编码：空串直接落库后，「分仓结存」会把它归到一个
+    // 叫「默认仓」的假仓库，与真正的「01 主仓」分成两行，同一种物料出现
+    // 两个仓、数量还对不上（实测 I01 在 01 有 100、在「默认仓」有 -5）。
+    // 采购入库、销售出库、调拨都走了 `warehouse::resolve`，只有这里漏了。
+    let warehouse = crate::warehouse::resolve(db, warehouse)?;
     if !qty.is_zero() {
         if !amount.is_positive() {
             return Err(fincore::FinError::msg(
@@ -320,6 +325,19 @@ pub fn stock_adjust_full(
             StockKind::OtherIn
         };
         let price = amount.checked_div(qty.abs()).unwrap_or(Money::ZERO);
+        // **金额方向也必须跟着数量走**，不能只把 kind 换成 OtherOut。
+        //
+        // 结存金额是「逐行 amount 求和」（`stock_state` / `gl_reconcile` 都这么算），
+        // 而出库行的 amount 在全仓约定里是**负数**（销售出库 -45000、结转成本 -45000）。
+        // 上一版只修了 kind 与单价，amount 仍是正数 → 盘亏 5 件 2500 元的流水落成
+        // `other_out qty=-5 amount=+2500`，账面存货不减反增 2500，
+        // 与总账（凭证里存货科目是贷方 2500）差出整整两倍，gl-reconcile 报 2500 差异。
+        // 入库为正、出库为负：这里统一按 qty 的符号给 amount 定方向。
+        let amount = if qty.is_negative() {
+            amount.negated()
+        } else {
+            amount
+        };
         return stock_insert(
             db,
             &StockMove {
@@ -2078,7 +2096,19 @@ mod tests {
             m("500"),
             "单价必须为正：金额 / |数量|"
         );
-        assert_eq!(Money::parse_or_zero(&row.3), m("75000"));
+        assert_eq!(
+            Money::parse_or_zero(&row.3),
+            m("-75000"),
+            "出库行金额必须为负：结存金额是逐行 amount 求和，符号反了存货会不减反增"
+        );
+        // 结存必须真的减少（上一条只验了落库字段，字段对了但求和口径反了照样错）
+        let st = stock_state(db, "I01", p, CostMethod::MovingAverage).unwrap();
+        assert_eq!(st.qty, m("-50"), "期初 100 盘亏 150 → 结存 -50");
+        assert_eq!(
+            st.amount,
+            m("-25000"),
+            "期初 50000 盘亏 75000 → 结存 -25000"
+        );
     }
 
     #[test]
@@ -2098,6 +2128,33 @@ mod tests {
         let st = stock_state(&db, "M1", p, CostMethod::MovingAverage).unwrap();
         assert_eq!(st.qty, m("5"), "盘盈要有数量");
         assert_eq!(st.amount, m("40"), "盘盈要有金额");
+    }
+
+    /// 仓库传空串必须落成真实编码。
+    ///
+    /// 回归背景：空串直接进 `stock_move.warehouse` 之后，「分仓结存」会把它
+    /// 归到一个叫「默认仓」的假仓库，与真正的「01 主仓」分成两行，
+    /// 同一种物料出现两个仓、数量还对不上（实测 I01 在 01 有 100、在「默认仓」有 -5）。
+    #[test]
+    fn stock_adjust_resolves_blank_warehouse_to_default_code() {
+        let db = &tmpdb("adj-wh-blank");
+        let p = Period::new(2026, 1).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let id = stock_adjust_full(db, p, d, "I01", "", m("10"), m("1000"), "盘盈").unwrap();
+        let wh: String = db
+            .conn()
+            .query_row("SELECT warehouse FROM stock_move WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!wh.trim().is_empty(), "仓库不能落成空串，实际 {wh:?}");
+        assert!(
+            crate::warehouse::list(db)
+                .unwrap()
+                .iter()
+                .any(|w| w.code == wh),
+            "落库的仓库 {wh:?} 必须是仓库档案里真实存在的编码，否则分仓结存会多出一个假仓"
+        );
     }
 
     /// 给了数量但没给金额要拒：否则会算出负单价
@@ -2324,17 +2381,17 @@ mod tests {
         let p = Period::new(2026, 1).unwrap();
         stock_insert(&db, &mv(p, d(2026, 1, 5), StockKind::Purchase, "10", "8")).unwrap();
         // 调增 20 元
-        stock_adjust(&db, p, d(2026, 1, 31), "P001", "主仓", m("20"), "涨价").unwrap();
+        stock_adjust(&db, p, d(2026, 1, 31), "P001", "01", m("20"), "涨价").unwrap();
         let st = stock_state(&db, "P001", p, CostMethod::MovingAverage).unwrap();
         assert_eq!(st.qty, m("10"));
         assert_eq!(st.amount, m("100")); // 80 + 20
         assert_eq!(st.unit_cost(), m("10"));
         // 调减 10 元
-        stock_adjust(&db, p, d(2026, 1, 31), "P001", "主仓", m("-10"), "降价").unwrap();
+        stock_adjust(&db, p, d(2026, 1, 31), "P001", "01", m("-10"), "降价").unwrap();
         let st = stock_state(&db, "P001", p, CostMethod::MovingAverage).unwrap();
         assert_eq!(st.amount, m("90"));
         // 零调整报错
-        assert!(stock_adjust(&db, p, d(2026, 1, 31), "P001", "主仓", m("0"), "").is_err());
+        assert!(stock_adjust(&db, p, d(2026, 1, 31), "P001", "01", m("0"), "").is_err());
     }
 
     #[test]

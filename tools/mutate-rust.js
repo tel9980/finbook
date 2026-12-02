@@ -3456,6 +3456,41 @@ const MUT = [
     to: "    let customer_unknown = false;",
     cmd: ["test", "-p", "finweb", "--test", "api", "sales::order_with_unknown_customer_warns_but_succeeds"],
   },
+  {
+    name: "419 盘亏流水金额不取反（账面存货不减反增，与总账差一倍）",
+    file: "crates/findb/src/business.rs",
+    from: "        let amount = if qty.is_negative() {\n            amount.negated()\n        } else {\n            amount\n        };",
+    to: "        let amount = amount;",
+    cmd: ["test", "-p", "findb", "--lib", "business::tests::stock_adjust_negative_qty_goes_out_with_positive_price"],
+  },
+  {
+    name: "420 盘盈盘亏落库不解析仓库（分仓结存多出一个假仓）",
+    file: "crates/findb/src/business.rs",
+    from: "    let warehouse = crate::warehouse::resolve(db, warehouse)?;\n    if !qty.is_zero() {",
+    to: "    let warehouse = warehouse.to_string();\n    if !qty.is_zero() {",
+    cmd: ["test", "-p", "findb", "--lib", "business::tests::stock_adjust_resolves_blank_warehouse_to_default_code"],
+  },
+  {
+    name: "421 盘点单不拦负数实盘（强控也能把库存盘成负数）",
+    file: "crates/findb/src/stocktake.rs",
+    from: "        if count_qty.is_negative() {",
+    to: "        if false {",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_create_rejects_negative_counted_qty"],
+  },
+  {
+    name: "422 盘点流水仓库留空（盘点结束后查不出盘的是哪个仓）",
+    file: "crates/findb/src/stocktake.rs",
+    from: "    let warehouse = &crate::warehouse::resolve(db, warehouse)?;",
+    to: "    let warehouse = &warehouse.to_string();",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_create_resolves_blank_warehouse_on_stock_moves"],
+  },
+  {
+    name: "423 账龄上次进货不按期间截断（天数凭空变短，与结存口径矛盾）",
+    file: "crates/findb/src/inventory2.rs",
+    from: "\"SELECT biz_date FROM stock_move WHERE item=?1 AND qty>0 AND period<=?2 \\\n             ORDER BY biz_date DESC LIMIT 1\",",
+    to: "\"SELECT biz_date FROM stock_move WHERE item=?1 AND qty>0 \\\n             ORDER BY biz_date DESC LIMIT 1\",",
+    cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::inv_aging_last_in_is_bounded_by_period"],
+  },
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */
