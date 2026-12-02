@@ -50,6 +50,7 @@ pub(crate) mod consign;
 pub(crate) mod export;
 pub(crate) mod fixture;
 pub(crate) mod funds;
+pub(crate) mod fx;
 pub(crate) mod hr;
 pub(crate) mod inventory;
 pub(crate) mod meter;
@@ -74,6 +75,7 @@ use self::consign::*;
 use self::export::*;
 use self::fixture::*;
 use self::funds::*;
+use self::fx::*;
 use self::hr::*;
 use self::inventory::*;
 use self::meter::*;
@@ -340,6 +342,11 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/periods/:ymm/year-end", post(period_year_end))
         .route("/api/periods/:ymm/close", post(period_close))
         .route("/api/periods/:ymm/unclose", post(period_unclose))
+        // 期末调汇（外币重估）：汇率维护 + 试算 + 生成调汇凭证，与桌面端同口径
+        .route("/api/fx", get(get_fx))
+        .route("/api/fx/rates", post(save_fx_rate))
+        .route("/api/fx/rates/:ymm/:currency", delete(delete_fx_rate))
+        .route("/api/fx/adjust", post(post_fx_adjust))
         // 科目 / 凭证
         .route("/api/accounts", get(list_accounts))
         .route("/api/accounts/fill-defaults", post(fill_default_accounts))

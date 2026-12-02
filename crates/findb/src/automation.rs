@@ -917,6 +917,157 @@ mod tests {
         assert_eq!(v2.debit_total(), Money::parse("200").unwrap());
     }
 
+    /// 没维护期末汇率时不能出凭证 —— 宁可什么都不做，也不要留一张 0 元调汇凭证。
+    ///
+    /// 一张 0 元凭证看着无害，实际会把「本期是否已调汇」这个判断搅乱：
+    /// 会计看到凭证列表里有一张「期末调汇」就以为调过了，差额却还在。
+    #[test]
+    fn fx_adjust_without_rates_makes_no_voucher() {
+        let db = tmpdb("fxnorate");
+        let p = Period::new(2026, 1).unwrap();
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+
+        let mut v = Voucher::new(p, d, "记", 1);
+        v.push_entry(Entry {
+            debit: Money::parse("7000").unwrap(),
+            credit: Money::ZERO,
+            aux: AuxRef {
+                customer: Some("C01".into()),
+                ..Default::default()
+            },
+            currency: Some("USD".into()),
+            rate: Some(Money::parse("7").unwrap().inner()),
+            amount_for: Some(Money::parse("1000").unwrap()),
+            ..Entry::new(1, "112201", "出口销售")
+        });
+        v.push_entry(Entry {
+            debit: Money::ZERO,
+            credit: Money::parse("7000").unwrap(),
+            ..Entry::new(2, "600101", "出口销售")
+        });
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, id, "p").unwrap();
+
+        // 有外币业务、但一条汇率都没维护
+        assert!(fx_list(&db, p).unwrap().is_empty());
+        assert!(fx_calc(&db, p).unwrap().is_empty());
+        assert!(
+            fx_adjust(&db, p, d, FX_GAIN_ACCOUNT, "u")
+                .unwrap()
+                .is_none(),
+            "没汇率不该生成调汇凭证"
+        );
+    }
+
+    /// 外币贬值（差额为负）时，调汇必须记在贷方 —— 冲减资产，不是又加一笔。
+    ///
+    /// 这一条是给「借贷方向搞反」兜底的：把 `diff` 一律按绝对值记借方，
+    /// 账面上资产会越调越多，而总账仍平（因为贷方汇兑损益跟着一起错），
+    /// 试算平衡查不出来，只有对着单个科目看余额方向才发现。
+    #[test]
+    fn fx_adjust_puts_negative_diff_on_credit_side() {
+        let db = tmpdb("fxneg");
+        let p = Period::new(2026, 1).unwrap();
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+
+        let mut v = Voucher::new(p, d, "记", 1);
+        v.push_entry(Entry {
+            debit: Money::parse("7000").unwrap(),
+            credit: Money::ZERO,
+            aux: AuxRef {
+                customer: Some("C01".into()),
+                ..Default::default()
+            },
+            currency: Some("USD".into()),
+            rate: Some(Money::parse("7").unwrap().inner()),
+            amount_for: Some(Money::parse("1000").unwrap()),
+            ..Entry::new(1, "112201", "出口销售")
+        });
+        v.push_entry(Entry {
+            debit: Money::ZERO,
+            credit: Money::parse("7000").unwrap(),
+            ..Entry::new(2, "600101", "出口销售")
+        });
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, id, "p").unwrap();
+
+        // 期末 6.8 → 6800，差 -200
+        fx_set(&db, p, "USD", Money::parse("6.8").unwrap()).unwrap();
+        let lines = fx_calc(&db, p).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].diff, Money::parse("-200").unwrap());
+
+        let vid = fx_adjust(&db, p, d, FX_GAIN_ACCOUNT, "u").unwrap().unwrap();
+        let v2 = crate::vouchers::get(&db, vid).unwrap().unwrap();
+        let asset = v2
+            .entries
+            .iter()
+            .find(|e| e.account_code == "112201")
+            .unwrap();
+        assert_eq!(asset.debit, Money::ZERO, "外币资产贬值不该记借方");
+        assert_eq!(
+            asset.credit,
+            Money::parse("200").unwrap(),
+            "应贷记 200 冲减"
+        );
+        let gain = v2
+            .entries
+            .iter()
+            .find(|e| e.account_code == FX_GAIN_ACCOUNT)
+            .unwrap();
+        assert_eq!(
+            gain.debit,
+            Money::parse("200").unwrap(),
+            "汇兑损益记借方 200"
+        );
+    }
+
+    /// 草稿的外币分录不能进调汇基数。
+    ///
+    /// 这条守的是一个真出过事的边界：`fx_calc` 早先写 `status != 'void'`，
+    /// 而 `fx_adjust` 自己产出的调汇凭证正是**草稿**——于是第二次点「试算」时
+    /// 把上次调汇的结果当成了新的外币余额基数，汇兑损益一次比一次大。
+    /// 现在口径是全仓统一的「只取已记账」，草稿必须看不见。
+    #[test]
+    fn fx_calc_ignores_draft_foreign_entries() {
+        let db = tmpdb("fxdraft");
+        let p = Period::new(2026, 1).unwrap();
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+
+        let mut v = Voucher::new(p, d, "记", 1);
+        v.push_entry(Entry {
+            debit: Money::parse("7000").unwrap(),
+            credit: Money::ZERO,
+            aux: AuxRef {
+                customer: Some("C01".into()),
+                ..Default::default()
+            },
+            currency: Some("USD".into()),
+            rate: Some(Money::parse("7").unwrap().inner()),
+            amount_for: Some(Money::parse("1000").unwrap()),
+            ..Entry::new(1, "112201", "出口销售")
+        });
+        v.push_entry(Entry {
+            debit: Money::ZERO,
+            credit: Money::parse("7000").unwrap(),
+            ..Entry::new(2, "600101", "出口销售")
+        });
+        // 只保存，不记账
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        fx_set(&db, p, "USD", Money::parse("7.2").unwrap()).unwrap();
+
+        assert!(
+            fx_calc(&db, p).unwrap().is_empty(),
+            "草稿凭证不该进调汇基数——否则重复调汇会把上次结果再调一遍"
+        );
+
+        // 记账之后才该算出来
+        crate::vouchers::post(&db, id, "p").unwrap();
+        let lines = fx_calc(&db, p).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].diff, Money::parse("200").unwrap());
+    }
+
     #[test]
     fn auto_transfer_carry_and_accrue() {
         let db = tmpdb("at");

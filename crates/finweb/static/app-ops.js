@@ -596,7 +596,8 @@ async function viewPeriodEnd(main) {
       ${can("period_close") ? `<button class="btn danger" id="pe-unclose">反结账</button>` : ""}
     </div>
     <div class="muted" id="pe-status" style="margin-bottom:8px">加载中…</div>
-    <div id="pe-issues"></div>`;
+    <div id="pe-issues"></div>
+    <div id="pe-fx" style="margin-top:10px"></div>`;
   const periodOf = () => $("#pe-period", main).value.trim();
   const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   async function refresh() {
@@ -648,7 +649,87 @@ async function viewPeriodEnd(main) {
     if (!(await confirmDialog(`确定对 ${p} 反结账？反结账后该期间可以重新录入凭证。`, true))) return;
     try { await post(`/periods/${encodeURIComponent(p)}/unclose`); toast(`${p} 已反结账`, "ok"); refresh(); } catch (e) { toast(e.message, "err"); }
   };
+
+  // ---- 期末调汇（外币重估）----
+  // 桌面端早有这块，Web 端一直没有入口 —— 做外币的账套只能用桌面端。
+  // 这里复用同一批 /api/fx 接口，算法在 Rust 里只有一份（automation::fx_calc）。
+  async function refreshFx() {
+    const p = periodOf();
+    const box = $("#pe-fx", main);
+    if (!box) return;
+    if (!/^\d{6}$/.test(p)) { box.innerHTML = ""; return; }
+    try {
+      const d = await api(`/fx?period=${encodeURIComponent(p)}`);
+      const rrows = (d.rates || []).map((r) => `<tr>
+          <td>${esc(r.currency)}</td><td class="num">${esc(r.rate_text)}</td>
+          <td><button class="btn ghost" data-fx-del="${esc(r.currency)}">删除</button></td>
+        </tr>`).join("") || `<tr><td colspan="3" class="muted">还没有维护本期汇率</td></tr>`;
+      const miss = (d.missing || []).length
+        ? `<div style="color:var(--warn-t,#b46a00);margin-top:4px">本期有外币业务但没维护汇率的币种：<b>${esc((d.missing || []).join("、"))}</b></div>`
+        : "";
+      const lrows = (d.lines || []).map((l) => `<tr>
+          <td>${esc(l.account_code)}</td><td>${esc(l.aux_key || "—")}</td><td>${esc(l.currency)}</td>
+          <td class="num">${esc(l.foreign)}</td><td class="num">${esc(l.book)}</td>
+          <td class="num">${esc(l.restated)}</td>
+          <td class="num" style="color:${String(l.diff).startsWith("-") ? "var(--err,#c00)" : "var(--ok,#2e7d32)"}">${esc(l.diff)}</td>
+        </tr>`).join("") || `<tr><td colspan="7" class="muted">本期没有需要调汇的外币余额（或尚未维护汇率）</td></tr>`;
+      const canOp = can("carry_forward");
+      box.innerHTML = `<div class="panel"><b>期末调汇（外币重估）</b>
+        <div class="muted" style="font-size:12px;margin:4px 0 8px">按期末汇率重估外币科目余额，差额计入 ${esc(d.gain_account || "660304")} 汇兑损益。</div>
+        <div style="display:grid;grid-template-columns:1fr 1.6fr;gap:12px">
+          <div>
+            <div style="font-weight:600;margin-bottom:4px">本期汇率</div>
+            <table class="grid"><thead><tr><th>币种</th><th class="num">1 外币 = ? 本位币</th><th></th></tr></thead><tbody>${rrows}</tbody></table>
+            ${canOp ? `<div class="toolbar" style="margin-top:6px">
+              <input id="fx-cur" placeholder="USD" style="width:70px" />
+              <input id="fx-rate" placeholder="汇率 如 7.18" style="width:120px" />
+              <button class="btn" id="fx-add">保存汇率</button>
+            </div>` : ""}
+            ${miss}
+          </div>
+          <div>
+            <div style="font-weight:600;margin-bottom:4px">试算差额（只算不写库）</div>
+            <table class="grid"><thead><tr><th>科目</th><th>往来</th><th>币种</th><th class="num">原币</th><th class="num">账面本位币</th><th class="num">重述后</th><th class="num">差额</th></tr></thead><tbody>${lrows}</tbody></table>
+            <div style="margin-top:6px">合计差额：<b>${esc(d.total_abs || "0.00")}</b>
+              ${canOp ? `<button class="btn primary" id="fx-gen" style="margin-left:8px">生成调汇凭证</button>` : ""}
+            </div>
+          </div>
+        </div>
+      </div>`;
+      const add = $("#fx-add", box);
+      if (add) add.onclick = async () => {
+        const cur = $("#fx-cur", box).value.trim();
+        const rate = $("#fx-rate", box).value.trim();
+        if (!cur) { toast("先填币种，如 USD", "err"); return; }
+        if (!rate) { toast("先填汇率", "err"); return; }
+        try {
+          await post("/fx/rates", { period: p, currency: cur, rate });
+          toast(`已保存 ${cur.toUpperCase()} 汇率`, "ok");
+          refreshFx();
+        } catch (e) { toast(e.message, "err"); }
+      };
+      $all("[data-fx-del]", box).forEach((b) => {
+        b.onclick = async () => {
+          const cur = b.getAttribute("data-fx-del");
+          if (!(await confirmDialog(`删除 ${p} 的 ${cur} 汇率？`, true))) return;
+          try { await api(`/fx/rates/${encodeURIComponent(p)}/${encodeURIComponent(cur)}`, { method: "DELETE" }); refreshFx(); } catch (e) { toast(e.message, "err"); }
+        };
+      });
+      const gen = $("#fx-gen", box);
+      if (gen) gen.onclick = async () => {
+        if (!(await confirmDialog(`为 ${p} 生成期末调汇凭证？生成的凭证是草稿，需到凭证列表核对后记账。`, false))) return;
+        try {
+          const r = await post("/fx/adjust", { period: p });
+          if (r.voucher_id) { toast(`已生成调汇凭证 #${r.voucher_id}（草稿，需记账）`, "ok"); if (r.hint) toast(r.hint, "warn"); }
+          else toast(r.hint || "本期没有需要调汇的差额", "warn");
+          refreshFx();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    } catch (e) { box.innerHTML = `<div class="muted">${esc(e.message)}</div>`; }
+  }
+
   refresh();
+  refreshFx();
 }
 
 // ===========================================================================

@@ -471,6 +471,7 @@ mod consign;
 mod export;
 mod fixture;
 mod funds;
+mod fx;
 mod hr;
 mod inventory;
 mod meter;
