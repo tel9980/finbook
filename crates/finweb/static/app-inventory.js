@@ -584,7 +584,8 @@ async function viewInvCount(main) {
       $all("[data-ic-apply]").forEach((b) => b.onclick = async () => {
         try {
           const r2 = await postJson(`/inventory/count/${b.dataset.icApply}/apply`, {});
-          toast(r2.voucher_id ? `已应用，盘盈盘亏凭证 #${r2.voucher_id}` : `已应用（${r2.message || "仅调库存流水"}）`, "ok");
+          toast(r2.voucher_id ? `已应用，盘盈盘亏凭证 #${r2.voucher_id}（草稿，需记账）` : `已应用（${r2.message || "仅调库存流水"}）`, "ok");
+          if (r2.hint) toast(r2.hint, "warn");
           load();
         } catch (e) { toast(e.message, "err"); }
       });

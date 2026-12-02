@@ -1477,3 +1477,106 @@ async fn prod_complete_rejects_over_completion() {
     let b = body_string(resp).await;
     assert_eq!(st, StatusCode::OK, "足量完工应放行：{b}");
 }
+
+/// 盘点应用后必须提示「凭证还是草稿，得去记账」。
+///
+/// 回归背景：`apply` 生成了盘盈盘亏凭证（状态 draft），但响应里一个字都不提。
+/// 用户刚点完「应用」，转头看「存货↔总账对账」就是一笔差异 —— 因为草稿不进余额，
+/// 而流水已经减了。这时系统若还沉默，用户只会认定是软件算错了。
+#[tokio::test]
+async fn count_apply_reports_draft_hint() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get("/api/dashboard", &sid))
+        .await
+        .unwrap();
+    let dash: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let cur_ymm: i32 = dash["current_period"]
+        .as_str()
+        .unwrap()
+        .replace('-', "")
+        .parse()
+        .unwrap();
+    let d15 = format!("{}-15", dash["current_period"].as_str().unwrap());
+
+    // 备一笔库存 + 标准价：盘亏 5 件 × 10 元
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/inventory/adjust",
+            &sid,
+            serde_json::json!({
+                "period": cur_ymm, "date": d15, "item": "140301",
+                "warehouse": "01", "delta": "500", "qty": "20", "memo": "造库存"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "造库存");
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/cost/configs",
+            &sid,
+            serde_json::json!({ "item": "140301", "method": "moving_average", "standard_cost": "10" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "配标准价");
+
+    // 建盘点单：实盘 15（账面 20）→ 盘亏 5 × 10 = 50
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/inventory/count",
+            &sid,
+            serde_json::json!({
+                "period": cur_ymm, "date": d15, "warehouse": "01", "memo": "盘亏造数",
+                "lines": [{ "item": "140301", "batch_no": "", "count_qty": "15" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "建盘点单：{b}");
+    let cid = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 应用 → 必须带 hint 且点名「记账」
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/inventory/count/{cid}/apply"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    let st = resp.status();
+    let b = body_string(resp).await;
+    assert_eq!(st, StatusCode::OK, "应用盘点：{b}");
+    let r: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let hint = r["hint"].as_str().unwrap_or("");
+    assert!(
+        hint.contains("记账"),
+        "应用盘点后必须提示还得记账，实际 hint={hint:?}（响应 {b}）"
+    );
+    assert!(
+        hint.contains("草稿"),
+        "要说明凭证此刻是草稿，实际 hint={hint:?}"
+    );
+    // 凭证确实是草稿：状态未被自动改成 posted
+    let vid = r["voucher_id"].as_i64().expect("应出凭证");
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_get(&format!("/api/vouchers"), &sid))
+        .await
+        .unwrap();
+    let b = body_string(resp).await;
+    let list: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let v = list
+        .as_array()
+        .expect("凭证列表是数组")
+        .iter()
+        .find(|v| v["id"].as_i64() == Some(vid))
+        .unwrap_or_else(|| panic!("列表里应有凭证 {vid}：{b}"));
+    assert_eq!(v["status"], "draft", "盘点凭证应保持草稿：{v}");
+}

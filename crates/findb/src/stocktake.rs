@@ -311,8 +311,8 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
     let mut legs: Vec<Entry> = Vec::new();
     let mut ln: i32 = 1;
     for r in rows.iter().filter(|r| r.diff.is_positive()) {
-        legs.push(crate::scm2::estimate_item_entry(
-            db, &r.item, r.value, &memo, ln, true,
+        legs.push(crate::scm2::estimate_item_entry_qty(
+            db, &r.item, r.value, r.diff, &memo, ln, true,
         ));
         ln += 1;
     }
@@ -331,8 +331,16 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
         ln += 1;
     }
     for r in rows.iter().filter(|r| r.diff.is_negative()) {
-        legs.push(crate::scm2::estimate_item_entry(
-            db, &r.item, r.value, &memo, ln, false,
+        // 数量只填绝对值：方向由借贷方表达（借方=盘盈、贷方=盘亏），
+        // 与 `validate_entry` 的全仓口径一致；填负数会触发「数量不该为负」的提醒。
+        legs.push(crate::scm2::estimate_item_entry_qty(
+            db,
+            &r.item,
+            r.value,
+            r.diff.abs(),
+            &memo,
+            ln,
+            false,
         ));
         ln += 1;
     }
@@ -345,8 +353,17 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
         } else {
             crate::business::StockKind::OtherOut
         };
-        // 单价=标准价（amount=0 → 计价引擎按 qty×price 入账）
+        // 单价=标准价，金额必须跟着落库。
+        //
+        // 曾经这里写 `amount: Money::ZERO`，注释说「由计价引擎按 qty×price 入账」——
+        // 但计价引擎（`stock_summary`）**只回写 `StockKind::Sale` 行的 amount**，
+        // 盘盈盘亏是 other_in / other_out，永远等不到回写。结果是数量减了、金额
+        // 一分没动：`存货核算↔总账对账`（stock_move.amount 汇总 vs 存货辅助余额）
+        // 立刻报差异，而凭证是照「差异×标准价」出的，账面上两边明明都对。
+        // 金额口径与凭证腿一致：出库为负（全仓「入库正、出库负」的约定），
+        // 所以直接用带符号的 diff × std，不做 abs。
         let std = crate::business::item_standard_cost(db, &r.item).unwrap_or(Money::ZERO);
+        let amount = (r.diff * std).round2();
         crate::business::stock_insert_of(
             &tx,
             &crate::business::StockMove {
@@ -359,7 +376,7 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
                 batch_no: r.batch_no.clone(),
                 qty: r.diff,
                 price: std,
-                amount: Money::ZERO,
+                amount,
                 voucher_id: None,
                 memo: format!("盘点 {}", doc.no),
             },
@@ -499,6 +516,140 @@ mod tests {
                 .iter()
                 .any(|w| w.code == wh),
             "落库仓库 {wh:?} 必须是仓库档案里真实存在的编码"
+        );
+    }
+
+    /// 盘点流水的 amount 必须跟着差异落库（曾经恒为 0）。
+    ///
+    /// 回归背景：`count_apply` 写流水时 `amount: Money::ZERO`，注释说「由计价引擎
+    /// 按 qty×price 入账」，但计价引擎（`stock_summary`）只回写 `StockKind::Sale`
+    /// 行，盘盈盘亏是 other_in / other_out，永远等不到回写。结果是数量减了、
+    /// 金额一分没动，「存货核算↔总账对账」立刻报差异 —— 而凭证是照
+    /// 「差异×标准价」出的，两边账面上明明都对，用户根本查不出是谁错了。
+    #[test]
+    fn count_apply_writes_amount_on_stock_moves() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        seed_stock(&db, "P010", m("20"), m("10"));
+        crate::business::item_cost_method_set(&db, "P010", Some("moving_average"), m("10"))
+            .unwrap();
+        let (id, _) = count_create(
+            &db,
+            p,
+            d(2026, 1, 10),
+            "",
+            "盘亏落金额",
+            &[("P010".to_string(), String::new(), m("15"), String::new())],
+            "u",
+        )
+        .unwrap();
+        count_apply(&db, id, "u").unwrap();
+        // 出库行：qty=-5、amount 必须是 -50（入正出负），不能是 0
+        let (qty, amount): (String, String) = db
+            .conn()
+            .query_row(
+                "SELECT qty, amount FROM stock_move WHERE item='P010' AND kind='other_out'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            Money::parse_or_zero(&qty),
+            m("-5"),
+            "数量应为 -5，实际 {qty}"
+        );
+        assert_eq!(
+            Money::parse_or_zero(&amount),
+            m("-50"),
+            "流水金额必须跟着差异落库（入正出负），实际 {amount}"
+        );
+    }
+
+    /// 盘盈也要落正金额，且分录数量要用真实差异数量（不是 1）。
+    #[test]
+    fn count_apply_gain_writes_amount_and_real_qty() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        seed_stock(&db, "P011", m("20"), m("10"));
+        crate::business::item_cost_method_set(&db, "P011", Some("moving_average"), m("10"))
+            .unwrap();
+        let (id, _) = count_create(
+            &db,
+            p,
+            d(2026, 1, 10),
+            "",
+            "盘盈落金额",
+            &[("P011".to_string(), String::new(), m("26"), String::new())],
+            "u",
+        )
+        .unwrap();
+        let (_, vid, value) = count_apply(&db, id, "u").unwrap();
+        assert_eq!(value, m("60"), "盘盈价值 = 6×10");
+        let amount: String = db
+            .conn()
+            .query_row(
+                "SELECT amount FROM stock_move WHERE item='P011' AND kind='other_in'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            Money::parse_or_zero(&amount),
+            m("60"),
+            "盘盈流水金额应为 60"
+        );
+        // 凭证的存货腿数量应是真实的 6 件，不是 1 件
+        let v = crate::vouchers::get(&db, vid.unwrap()).unwrap().unwrap();
+        let item_leg = v
+            .entries
+            .iter()
+            .find(|e| e.aux.item.as_deref() == Some("P011"))
+            .expect("应有存货腿");
+        assert_eq!(
+            item_leg.qty,
+            Some(m("6")),
+            "存货腿数量应是真实差异 6 件，实际 {:?}",
+            item_leg.qty
+        );
+    }
+
+    /// 存货档案里配了「存货科目」就记到那个科目，不能一律回退材料科目。
+    ///
+    /// 回归背景：账套只有一个 `biz_accounts.material`（默认 140301 原材料），
+    /// 盘亏产成品也记 140301 —— 存货科目余额表上 140301 凭空多一笔、140501 没减。
+    /// 辅助核算按 item 汇总所以对账表对得上，**科目明细账却是错的**。
+    #[test]
+    fn count_apply_uses_item_inv_account_when_configured() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        seed_stock(&db, "P012", m("20"), m("10"));
+        crate::business::item_cost_method_set(&db, "P012", Some("moving_average"), m("10"))
+            .unwrap();
+        // 建存货档案并配存货科目 = 1405（库存商品）
+        let mut ent = fincore::AuxEntity::new(fincore::AuxKind::Item, "P012", "产成品P012");
+        ent.props
+            .insert("inv_account".to_string(), "140501".to_string());
+        crate::auxs::insert(&db, &ent).unwrap();
+        let (id, _) = count_create(
+            &db,
+            p,
+            d(2026, 1, 10),
+            "",
+            "盘亏产成品",
+            &[("P012".to_string(), String::new(), m("18"), String::new())],
+            "u",
+        )
+        .unwrap();
+        let (_, vid, _) = count_apply(&db, id, "u").unwrap();
+        let v = crate::vouchers::get(&db, vid.unwrap()).unwrap().unwrap();
+        let item_leg = v
+            .entries
+            .iter()
+            .find(|e| e.aux.item.as_deref() == Some("P012"))
+            .expect("应有存货腿");
+        assert_eq!(
+            item_leg.account_code, "140501",
+            "配了存货科目就得记 140501，不能回退材料科目"
         );
     }
 

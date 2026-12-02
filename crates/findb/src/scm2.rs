@@ -20,8 +20,29 @@ fn now() -> String {
 // ===========================================================================
 
 /// 暂估借方科目：存货编码本身在科目表 → 直接当科目用（请购/暂估惯例 140301）；
-/// 否则回退账套配置的暂估材料科目（biz_accounts.material）。盘点凭证复用。
+/// 其次看存货档案里配的「存货科目」（props.inv_account），最后才回退账套配置的
+/// 暂估材料科目（biz_accounts.material）。盘点凭证复用。
+///
+/// **为什么要加档案级科目**：账套只有一个 `biz_accounts.material`，但真实账套里
+/// 原材料在 140301、产成品在 140501 是常识。原来一律回退到 material，于是
+/// 「盘亏产成品」的凭证借/贷 140301（原材料），存货科目余额表上 140301 凭空多了
+/// 一笔、140501 又没减 —— 辅助核算按 item 汇总所以对账表能对上，**科目明细账却是错的**。
 pub(crate) fn estimate_account(db: &Db, item: &str) -> String {
+    if let Ok(Some(e)) = crate::auxs::get(db, fincore::AuxKind::Item, item) {
+        if let Some(acc) = e
+            .props
+            .get("inv_account")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if crate::accounts::chart(db)
+                .map(|ch| ch.get(acc).is_some())
+                .unwrap_or(false)
+            {
+                return acc.to_string();
+            }
+        }
+    }
     match crate::accounts::chart(db) {
         Ok(ch) if ch.get(item).is_some() => item.to_string(),
         _ => db.options().biz_accounts.material.clone(),
@@ -35,6 +56,23 @@ pub(crate) fn estimate_item_entry(
     db: &Db,
     item: &str,
     amount: Money,
+    memo: &str,
+    line: i32,
+    on_debit: bool,
+) -> fincore::Entry {
+    estimate_item_entry_qty(db, item, amount, Money::ONE, memo, line, on_debit)
+}
+
+/// 同上，但数量/单价由调用方给（盘点要用**真实差异数量**，不能用 1）。
+///
+/// 原来的实现把数量科目一律写成 `qty=1, price=金额`，对暂估是够用的（暂估没有
+/// 明确数量），但盘点不一样：盘亏 5 件 2500 元记成「数量 1、单价 2500」，
+/// 数量金额式明细账上这一笔就成了 1 件，存货数量账直接对不上实物。
+pub(crate) fn estimate_item_entry_qty(
+    db: &Db,
+    item: &str,
+    amount: Money,
+    qty: Money,
     memo: &str,
     line: i32,
     on_debit: bool,
@@ -55,8 +93,12 @@ pub(crate) fn estimate_item_entry(
                 };
             }
             if a.has_qty {
-                e.qty = Some(Money::ONE);
-                e.price = Some(amount);
+                // 注意：数量科目要求 `qty` 与金额自洽，校验按 qty×price 复核。
+                // 数量为 0 时不填，免得写进一笔「0 件 2500 元」的怪分录。
+                if !qty.is_zero() {
+                    e.qty = Some(qty);
+                    e.price = amount.checked_div(qty.abs()).map(|p| p.round_dp(4));
+                }
             }
         }
     }

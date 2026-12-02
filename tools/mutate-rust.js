@@ -3491,6 +3491,34 @@ const MUT = [
     to: "\"SELECT biz_date FROM stock_move WHERE item=?1 AND qty>0 \\\n             ORDER BY biz_date DESC LIMIT 1\",",
     cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::inv_aging_last_in_is_bounded_by_period"],
   },
+  {
+    name: "424 盘点流水金额恒为 0（对账表报差异，凭证却是对的）",
+    file: "crates/findb/src/stocktake.rs",
+    from: "        let amount = (r.diff * std).round2();",
+    to: "        let amount = Money::ZERO;",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_apply_writes_amount_on_stock_moves"],
+  },
+  {
+    name: "425 盘盈盘亏凭证用固定数量 1（数量金额账上丢了真实件数）",
+    file: "crates/findb/src/stocktake.rs",
+    from: "            db, &r.item, r.value, r.diff, &memo, ln, true,",
+    to: "            db, &r.item, r.value, Money::ONE, &memo, ln, true,",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_apply_gain_writes_amount_and_real_qty"],
+  },
+  {
+    name: "426 存货档案的存货科目被忽略（产成品盘亏记到原材料科目）",
+    file: "crates/findb/src/scm2.rs",
+    from: "            if crate::accounts::chart(db)\n                .map(|ch| ch.get(acc).is_some())\n                .unwrap_or(false)\n            {",
+    to: "            if false {",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_apply_uses_item_inv_account_when_configured"],
+  },
+  {
+    name: "427 盘点应用后不提示还得记账（用户以为系统算错）",
+    file: "crates/finweb/src/handlers/inventory.rs",
+    from: "        \"hint\": if vid.is_some() {",
+    to: "        \"hint\": if false {",
+    cmd: ["test", "-p", "finweb", "--test", "api", "inventory::count_apply_reports_draft_hint"],
+  },
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */
