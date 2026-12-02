@@ -4354,3 +4354,73 @@ async fn invoice_attachment_rejects_missing_invoice() {
     );
     assert!(b.contains("发票不存在"), "要说清是什么不存在：{b}");
 }
+
+/// 客户不在档案里 → 建单仍成功，但必须回报 warnings（以前静默 200 落库，
+/// 这张单没有信用额度、不进账龄，对账时查无此人）。
+#[tokio::test]
+async fn order_with_unknown_customer_warns_but_succeeds() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/so",
+            &sid,
+            serde_json::json!({
+                "period": 202601, "date": "2026-01-05", "customer_code": "GHOST",
+                "customer_name": "", "status": "Draft", "memo": "",
+                "lines": [{ "item_code": "140501", "qty_ordered": "1", "unit_price": "10", "tax_rate": "0" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "档案缺失不应拦死建单");
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["customer_unknown"], true);
+    let warns = v["warnings"].as_array().expect("必须回报 warnings");
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("GHOST")),
+        "警告要点名哪个客户不在档案：{warns:?}"
+    );
+}
+
+/// 客户有档案时不回报警告（否则每张单都弹一次，用户会习惯性忽略）。
+#[tokio::test]
+async fn order_with_known_customer_has_no_warning() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/aux",
+            &sid,
+            serde_json::json!({
+                "id": 0, "kind": "customer", "code": "KNOWN1", "name": "在册客户",
+                "parent_code": null, "disabled": false, "props": {}, "memo": ""
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/sales/so",
+            &sid,
+            serde_json::json!({
+                "period": 202601, "date": "2026-01-05", "customer_code": "KNOWN1",
+                "customer_name": "在册客户", "status": "Draft", "memo": "",
+                "lines": [{ "item_code": "140501", "qty_ordered": "1", "unit_price": "10", "tax_rate": "0" }]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["customer_unknown"], false);
+    assert!(v["warnings"]
+        .as_array()
+        .map(|a| a.is_empty())
+        .unwrap_or(true));
+}

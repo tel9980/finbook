@@ -74,6 +74,7 @@ pub fn test_state_with_static(static_dir: PathBuf) -> (Arc<WebState>, PathBuf, t
     // 身份对账：把 boss 种子为账套内管理员（复用生产逻辑）
     let ru = realm.get_user("boss").unwrap().expect("boss 应存在");
     finweb::realm::ensure_book_admin(&db, &ru).expect("种子账套管理员失败");
+
     drop(db);
     realm
         .register_book("b1", &book_path.to_string_lossy(), "boss", "预置公司")

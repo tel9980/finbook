@@ -622,11 +622,18 @@ pub fn batch_cost_report(
 ) -> DbResult<(Vec<BatchCostDetail>, Vec<BatchCostTotal>)> {
     // 流水侧：逐行取文本内存聚合（与 batch_balance 同模式，避免 SUM 类型亲和问题）
     // 不加 `batch_no <> ''`：不分批的流水同样要进合计，否则小企业看到的是全额差异
+    //
+    // **必须按期间截断**：账面侧 `aux_balance(..., to)` 本来就截到 `to`，流水侧若
+    // 把全表都算进来，选 2026-01 会看到 2026-12 的出入库 —— 差异列全是假的。
+    // 实测过：202512/202601/202602/202712 四个期间返回完全一样的数据，
+    // 用户拿它当「期末勾稽」会得出完全错误的结论。
     let mut st = db
         .conn()
-        .prepare("SELECT item, batch_no, qty, amount FROM stock_move")?;
+        .prepare("SELECT item, batch_no, qty, amount FROM stock_move WHERE period<=?1")?;
     let raw: Vec<(String, String, String, String)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map(rusqlite::params![to.ymm()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     use std::collections::HashMap;
     let mut agg: HashMap<(String, String), (Money, Money)> = HashMap::new();
@@ -924,6 +931,48 @@ pub fn item_master(db: &Db) -> DbResult<Vec<ItemMasterRow>> {
 mod tests {
     use super::*;
     use crate::tests::mem;
+
+    /// 批次勾稽必须按期间截断：之前流水侧是全表扫，选 2026-01 会把 2026-12
+    /// 的出入库也算进来，差异列全是假的。实测过四个期间返回完全一样的数据。
+    #[test]
+    fn batch_cost_report_respects_period() {
+        let db = mem();
+        let p1 = Period::new(2026, 1).unwrap();
+        let p2 = Period::new(2026, 2).unwrap();
+        use crate::business::{stock_insert, StockKind, StockMove};
+        let mv = |period, qty: &str, amount: &str| StockMove {
+            id: 0,
+            period,
+            biz_date: period.last_day(),
+            kind: StockKind::OtherIn,
+            item: "BC01".into(),
+            warehouse: String::new(),
+            batch_no: String::new(),
+            qty: Money::parse(qty).unwrap(),
+            price: Money::ZERO,
+            amount: Money::parse(amount).unwrap(),
+            voucher_id: None,
+            memo: String::new(),
+        };
+        stock_insert(&db, &mv(p1, "10", "1000")).unwrap();
+        stock_insert(&db, &mv(p2, "20", "4000")).unwrap();
+        // 1 月只看 1 月的 1000
+        let (_, t1) = batch_cost_report(&db, p1).unwrap();
+        let row1 = t1.iter().find(|t| t.item == "BC01").unwrap();
+        assert_eq!(
+            row1.amount,
+            Money::parse("1000").unwrap(),
+            "1 月不能算上 2 月的流水"
+        );
+        // 2 月累计 5000
+        let (_, t2) = batch_cost_report(&db, p2).unwrap();
+        let row2 = t2.iter().find(|t| t.item == "BC01").unwrap();
+        assert_eq!(
+            row2.amount,
+            Money::parse("5000").unwrap(),
+            "2 月应累计到 5000"
+        );
+    }
 
     /// 不分批的流水也要进批次成本勾稽。
     ///

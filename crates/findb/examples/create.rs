@@ -28,6 +28,7 @@ fn main() {
         prepay_gate: String::new(),
         require_audit: false, // 审核环节已移除（未记账 → 记账两态）
         strict_cash: String::new(),
+        negative_stock: String::new(),
         voucher_words: fincore::chart::default_voucher_words(),
         print: Default::default(),
     };

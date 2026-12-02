@@ -182,11 +182,47 @@ fn validate(inv: &Invoice) -> Result<(), FinError> {
     Ok(())
 }
 
+/// 查重：同类型下同号码的发票是否已经入账。
+///
+/// **为什么必须在写库前查**：同一张票被导两次，账上就有两条一模一样的进项，
+/// 进项税会被多抵一次、成本会被多算一遍，而界面上看起来一切正常（两条都
+/// 合法、金额都对）。这类错对不上任何平衡关系，只能靠号码发现。
+///
+/// 只比 `kind + number`，不把 code / 日期 / 金额纳入判断：同一张票重复导时
+/// 这些字段可能被手改过（补录金额、改日期），拿它们做「同一张票」的判据
+/// 会让重复漏过去。
+pub fn check_duplicate(
+    db: &Db,
+    kind: &str,
+    number: &str,
+    exclude_id: i64,
+) -> DbResult<Option<Invoice>> {
+    let mut st = db.conn().prepare(&format!(
+        "SELECT {COLS} FROM invoice WHERE kind=?1 AND number=?2 AND id<>?3 ORDER BY id DESC LIMIT 1"
+    ))?;
+    let r = st
+        .query_row(rusqlite::params![kind, number, exclude_id], map)
+        .optional()
+        .map_err(crate::DbError::from)?;
+    Ok(r)
+}
+
 /// 新增发票，返回 id
 pub fn insert(db: &Db, inv: &Invoice, who: &str) -> DbResult<i64> {
     validate(inv)?;
+    if let Some(old) = check_duplicate(db, &inv.kind, &inv.number, 0)? {
+        return Err(FinError::state(format!(
+            "发票号 {} 已存在（{} 入库于 {}，金额 {}），拒绝重复入账",
+            inv.number,
+            old.kind,
+            old.created_at,
+            old.amount_tax.fmt_money()
+        ))
+        .into());
+    }
     let t = now();
-    db.conn().execute(
+    let tx = db.write_tx()?;
+    tx.execute(
         "INSERT INTO invoice(kind,code,number,date,buyer,seller,amount_tax,amount,tax,tax_rate,
             status,memo,attach_id,created_by,created_at,updated_at,
             parse_channel,raw_text,engine,confidence,needs_review,buyer_tax_no,seller_tax_no,item_summary)
@@ -227,13 +263,14 @@ pub fn insert(db: &Db, inv: &Invoice, who: &str) -> DbResult<i64> {
             inv.parse.item_summary,
         ],
     )?;
-    let id = db.conn().last_insert_rowid();
+    let id = tx.last_insert_rowid();
     db.log(
         who,
         "发票",
         "新增",
         &format!("#{id} {}{}", inv.kind, inv.number),
     )?;
+    tx.commit()?;
     Ok(id)
 }
 
@@ -257,6 +294,13 @@ pub fn find_by_number(db: &Db, kind: &str, number: &str) -> DbResult<Option<Invo
 /// 更新发票字段与状态
 pub fn update(db: &Db, inv: &Invoice) -> DbResult<()> {
     validate(inv)?;
+    if let Some(old) = check_duplicate(db, &inv.kind, &inv.number, inv.id)? {
+        return Err(FinError::state(format!(
+            "发票号 {} 已存在（#{} 入库于 {}），不能改成同一个号",
+            inv.number, old.id, old.created_at
+        ))
+        .into());
+    }
     let n = db.conn().execute(
         "UPDATE invoice SET kind=?2,code=?3,number=?4,date=?5,buyer=?6,seller=?7,
             amount_tax=?8,amount=?9,tax=?10,tax_rate=?11,status=?12,memo=?13,attach_id=?14,
@@ -577,6 +621,27 @@ mod tests {
         assert_eq!(in_sum.3, 2);
         let out_sum = sum.iter().find(|(k, _, _, _)| k == "out").unwrap();
         assert_eq!(out_sum.1, Money::parse("11300").unwrap());
+    }
+
+    /// 重号必须拒绝：进项税会多抵一次、成本多算一遍，而且**不破坏任何平衡关系**，
+    /// 只能靠号码本身发现。历史上只有预览时提示，真正入库直接插入。
+    #[test]
+    fn duplicate_number_is_rejected() {
+        let db = &mem();
+        let mut a = sample("in", "DUP01");
+        insert(db, &a, "u").unwrap();
+        a.id = 0;
+        a.amount = Money::parse("999").unwrap();
+        let err = insert(db, &a, "u").unwrap_err().to_string();
+        assert!(err.contains("已存在"), "重号应说明原因：{err}");
+        assert!(err.contains("DUP01"), "应报出重号：{err}");
+        // 改成不同号码就能进
+        a.number = "DUP02".into();
+        assert!(insert(db, &a, "u").is_ok());
+        // 同号但进/销项不同 → 是两个空间，允许（进项票与销项票本就可能撞号）
+        let mut b = sample("out", "DUP01");
+        b.id = 0;
+        assert!(insert(db, &b, "u").is_ok(), "不同 kind 下同号应当允许");
     }
 
     #[test]

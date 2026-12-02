@@ -231,6 +231,31 @@ pub fn stock_state(db: &Db, item: &str, upto: Period, method: CostMethod) -> DbR
     Ok(st)
 }
 
+/// 某存货截至某期的**结存数量**（重放全部流水，与 `stock_state` 同源）。
+///
+/// 单独开一个函数而不是让调用方自己 `stock_state(...).qty`：`stock_state` 会把
+/// 该存货的**全部流水**逐行喂给成本引擎（移动加权、FIFO 都要建批次队列），
+/// 只为拿一个数量是浪费；这里只需要 `SUM(qty)` 一条聚合 SQL。
+///
+/// 口径：入库为正、出库为负（全仓统一约定），所以直接求和即为结存。
+pub fn stock_qty(db: &Db, item: &str, upto: Period) -> DbResult<Money> {
+    // **不用 SQL 的 SUM**：qty 落库是 TEXT 定点串（`14.0000` 这种），
+    // `SUM(qty)` 会按字符串语义算；`SUM(CAST(qty AS REAL))` 又要过一遍浮点，
+    // 而 SQLite 在「全是整数」时还会返回 INTEGER 而不是 REAL，读成 f64 直接
+    // 报 `Invalid column type Real`。数量虽然不参与金额，但「够不够出库」的
+    // 判断同样不该有浮点误差——0.1+0.2 那类误差足以把「刚好够」判成「不够」。
+    // 所以取回文本、用 Money（Decimal）逐行累加。
+    let mut st = db
+        .conn()
+        .prepare("SELECT qty FROM stock_move WHERE item=?1 AND period<=?2")?;
+    let rows = st
+        .query_map(rusqlite::params![item, upto.ymm()], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.iter().map(|s| Money::parse_or_zero(s)).sum())
+}
+
 /// 成本调整（纯金额）：数量不变，仅调结存金额。`delta` 正=调增、负=调减。
 /// 以 kind=adjust 的流水落库（qty=0），保证可追溯。
 ///
@@ -279,14 +304,29 @@ pub fn stock_adjust_full(
             )
             .into());
         }
-        let price = amount.checked_div(qty).unwrap_or(Money::ZERO);
+        // **方向由数量符号决定，不由金额符号决定**。
+        //
+        // 回归背景：这里原来一律写 `OtherIn`，且 `price = amount / qty`。
+        // 传 `qty=-150, amount=75000`（盘亏 150 件、价值 75000）时落库成
+        // `kind='other_in', qty='-150', price='-500'` —— 一条「其他入库」
+        // 挂着负数量与负单价，结存数量直接算反，成本引擎也把它当入库参与
+        // 加权平均，之后所有出库单价全歪。实测把 I01 结存打成 -50 件。
+        //
+        // 全仓约定是「入库为正、出库为负」，所以数量为负必须走 `OtherOut`，
+        // 单价一律用金额除以数量的**绝对值**（单价永远为正，方向由 kind+qty 表达）。
+        let kind = if qty.is_negative() {
+            StockKind::OtherOut
+        } else {
+            StockKind::OtherIn
+        };
+        let price = amount.checked_div(qty.abs()).unwrap_or(Money::ZERO);
         return stock_insert(
             db,
             &StockMove {
                 id: 0,
                 period,
                 biz_date: date,
-                kind: StockKind::OtherIn,
+                kind,
                 item: item.to_string(),
                 warehouse: warehouse.to_string(),
                 batch_no: String::new(),
@@ -443,6 +483,24 @@ pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Ve
             };
             // 出库成本按统一单价（口径与 run_month_average 一致）
             let out_amount = (out_qty * unit2).round2();
+            // 逐条回写本期销售出库行的成本 —— 全月一次平均下所有出库行共用同一个
+            // 单价，但**必须逐行写回 `stock_move`**：`gl_reconcile` 与
+            // `batch_cost_report` 都是直接累加 `stock_move.amount` 的，只算汇总
+            // 不回写，流水侧出库金额就永远是 0，对账必然出现「金额全额差异」。
+            // 符号同样取负（出库行的 amount 与 qty 同号）。
+            if unit2.is_positive() {
+                for r in this_period
+                    .iter()
+                    .filter(|r| r.qty.is_negative() && r.kind == StockKind::Sale)
+                {
+                    stock_update_amount(
+                        db,
+                        r.id,
+                        unit2.round2(),
+                        (r.qty.abs() * unit2).round2().negated(),
+                    )?;
+                }
+            }
             out.push(StockSummary {
                 item: item.clone(),
                 in_qty,
@@ -498,6 +556,13 @@ pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Ve
                 let c = cost.unwrap_or(Money::ZERO);
                 s.out_amount += c;
                 // 回写本期的出库成本（失败必须上抛：静默吞错会留下"汇总已改、流水未改"的错账）
+                //
+                // 符号：`stock_move.amount` 的约定是「入库为正、出库为负」（入库行
+                // amount = qty × price，出库行 qty 本身是负的、amount 同号）。
+                // 这里 `c` 是**成本额（正数）**，直接写回会把出库行翻成正数 ——
+                // 于是 `gl_reconcile`（stock_move.amount 按存货累加）与
+                // `batch_cost_report` 都会把出库当入库算，存货对账凭空多出一倍。
+                // 必须取负。
                 stock_update_amount(
                     db,
                     r.id,
@@ -507,7 +572,7 @@ pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Ve
                         // 数量为 0 时单位成本按 0（原"除零返 0"口径显式化，守卫与旧行为一致）
                         c.checked_div(r.qty.abs()).unwrap_or(Money::ZERO).round2()
                     },
-                    c,
+                    c.negated(),
                 )?;
             }
         }
@@ -1974,6 +2039,48 @@ mod tests {
     /// 就必须同时有数量和金额，只给金额的调整在会计上根本不成立。
     ///
     /// 所以修法是补 `qty`，而不是放宽守卫。
+    /// 盘亏（数量为负）必须走 OtherOut、单价为正 —— 曾一律写 OtherIn
+    /// 且 price=amount/qty，于是落库成「其他入库 + 负数量 + 负单价」，
+    /// 结存数量算反、成本引擎把它当入库参与加权平均，之后所有出库单价全歪。
+    #[test]
+    fn stock_adjust_negative_qty_goes_out_with_positive_price() {
+        let db = &tmpdb("negadj_1");
+        let p = Period::new(2026, 1).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        // 先建 100 件 × 500 的期初
+        stock_adjust_full(db, p, d, "I01", "", m("100"), m("50000"), "期初").unwrap();
+        // 盘亏 150 件、价值 75000（现实中不会亏超过结存，但方向必须正确）
+        let id = stock_adjust_full(db, p, d, "I01", "", m("-150"), m("75000"), "盘亏").unwrap();
+        let row = db
+            .conn()
+            .query_row(
+                "SELECT kind, qty, price, amount FROM stock_move WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "other_out", "盘亏必须落 other_out，不能是 other_in");
+        // 数量/金额落库是定点串，比较取值而不是比较字符串（`-150` 与 `-150.00` 等价）
+        assert_eq!(
+            Money::parse_or_zero(&row.1),
+            m("-150"),
+            "数量保留负号（入库正、出库负）"
+        );
+        assert_eq!(
+            Money::parse_or_zero(&row.2),
+            m("500"),
+            "单价必须为正：金额 / |数量|"
+        );
+        assert_eq!(Money::parse_or_zero(&row.3), m("75000"));
+    }
+
     #[test]
     fn stock_adjust_with_qty_creates_coherent_balance() {
         let db = tmpdb("adjust-qty");
@@ -2126,6 +2233,89 @@ mod tests {
         let v = crate::vouchers::get(&db, id).unwrap().unwrap();
         assert!(v.balanced());
         assert_eq!(v.debit_total(), m("20"));
+    }
+
+    /// 回归：结转销售成本时回写流水金额**必须带负号**。
+    ///
+    /// `stock_move.amount` 的约定是「入库为正、出库为负」（出库行 qty 本身是负的）。
+    /// 早先回写的是成本额正数，于是出库行从 `-45000` 被改成 `+45000` ——
+    /// `gl_reconcile`（按 stock_move.amount 累加）和 `batch_cost_report` 都把
+    /// 出库当入库，存货对账凭空多出一倍（实测 I02 diff 90000）。
+    #[test]
+    fn carry_forward_writes_negative_out_amount() {
+        let db = tmpdb("outneg");
+        let p = Period::new(2026, 1).unwrap();
+        stock_insert(&db, &mv(p, d(2026, 1, 5), StockKind::Purchase, "100", "10")).unwrap();
+        let sid = stock_insert(&db, &mv(p, d(2026, 1, 20), StockKind::Sale, "-40", "0")).unwrap();
+
+        // 移动加权
+        stock_cost_voucher(
+            &db,
+            p,
+            d(2026, 1, 31),
+            CostMethod::MovingAverage,
+            "6401",
+            "140501",
+            "u",
+        )
+        .unwrap()
+        .expect("应生成结转凭证");
+        let out: String = db
+            .conn()
+            .query_row("SELECT amount FROM stock_move WHERE id=?1", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            Money::parse_or_zero(&out),
+            m("-400"),
+            "出库金额必须为负（回归前被写成 +400，对账多算一倍）"
+        );
+        // 库存侧合计 = 入库 1000 + 出库 -400 = 600，与结存金额一致
+        let rec = crate::balances::gl_reconcile(&db, p, None).unwrap();
+        assert_eq!(
+            rec.rows
+                .iter()
+                .find(|r| r.item == "P001")
+                .unwrap()
+                .stock_value,
+            m("600"),
+            "对账库存侧必须等于结存金额"
+        );
+    }
+
+    /// 全月一次平均同样要逐行回写（早先只算了汇总 out_amount 不回写，
+    /// 流水侧出库金额恒为 0，对账出现「金额全额差异」）。
+    #[test]
+    fn month_average_carry_forward_writes_each_out_row() {
+        let db = tmpdb("outneg_ma");
+        let p = Period::new(2026, 1).unwrap();
+        stock_insert(&db, &mv(p, d(2026, 1, 5), StockKind::Purchase, "100", "10")).unwrap();
+        let a = stock_insert(&db, &mv(p, d(2026, 1, 20), StockKind::Sale, "-30", "0")).unwrap();
+        let b = stock_insert(&db, &mv(p, d(2026, 1, 25), StockKind::Sale, "-20", "0")).unwrap();
+        stock_summary(&db, p, CostMethod::MonthAverage).unwrap();
+        for id in [a, b] {
+            let amt: String = db
+                .conn()
+                .query_row("SELECT amount FROM stock_move WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(
+                Money::parse_or_zero(&amt).is_negative(),
+                "全月一次平均的出库行也必须回写成负数，实际 {amt}"
+            );
+        }
+        let rec = crate::balances::gl_reconcile(&db, p, None).unwrap();
+        assert_eq!(
+            rec.rows
+                .iter()
+                .find(|r| r.item == "P001")
+                .unwrap()
+                .stock_value,
+            m("500"),
+            "1000 入 - 300 - 200 = 500"
+        );
     }
 
     #[test]

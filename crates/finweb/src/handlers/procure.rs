@@ -182,9 +182,16 @@ pub(super) async fn add_po_receipt(
                 .map(|l| findb::business::item_qc_required(db, &l.item_code))
         })
         .unwrap_or(false);
-    Ok(Json(
-        serde_json::json!({ "ok": true, "id": id, "qc_pending": qc_pending }),
-    ))
+    // 到货只落库存流水，**不自动出凭证**：暂估入库分录要等发票/结算口径定了才登
+    // （走「采购暂估」），所以必须明确告诉用户下一步，否则他会以为「到货了账就记了」，
+    // 月末对账才发现总账里根本没有这笔存货。实测踩过：收 10 件 5000 元后
+    // `batch-cost` 出现 I01 差异 5000.00，账面侧一条分录都没有。
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "qc_pending": qc_pending,
+        "estimate_hint": "到货只登记了库存数量，还没有入账凭证。请到「采购暂估」登记应付暂估（借 存货 / 贷 应付账款-暂估），或在发票到了之后按发票入账。"
+    })))
 }
 
 pub(super) async fn add_po_return(
@@ -421,6 +428,8 @@ pub(super) async fn save_po(
     if code.is_empty() {
         return Err(AppError::bad_request("供应商编码必填"));
     }
+    // 供应商不在档案里 → 建单照常，但明确告警（与 `save_so` 同一口径，理由见那里）。
+    let supplier_unknown = findb::auxs::get(db, fincore::AuxKind::Supplier, code)?.is_none();
     let name = if req.supplier_name.trim().is_empty() {
         code.to_string()
     } else {
@@ -528,7 +537,16 @@ pub(super) async fn save_po(
         "ok": true,
         "id": id,
         "total_amount": po.total_amount,
-        "total_tax": po.total_tax
+        "total_tax": po.total_tax,
+        "supplier_unknown": supplier_unknown,
+        "warnings": if supplier_unknown {
+            vec![format!(
+                "供应商 {} 不在供应商档案里：这张单不影响账龄与应付对账，付款时查不到人。请到「供应商档案」补一个",
+                code
+            )]
+        } else {
+            Vec::<String>::new()
+        }
     })))
 }
 

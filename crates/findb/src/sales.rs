@@ -996,6 +996,41 @@ pub fn so_shipment_all(
             &format!("{} 请求 {qty}，实际发货 {eff}（剩余 {remaining}）", so.no),
         )?;
     }
+    // ---- 负库存守卫：库存不够就必须先说话 ----
+    //
+    // 回归背景：盘点时发现「库存 10 件照样能发 99999 件」，流水里落一行
+    // `sale I01 -99999`，结存直接变成 -99895，而接口返回 200、一个字的提示都没有。
+    // 账上长出一个几万件的负库存，既没人知道是哪一步错的，也不知道该冲哪张单。
+    //
+    // 判据：`stock_qty(存货, 本期)` —— 截至本期（含）的全部流水求和。不用
+    // `stock_state().qty` 是为了避免为拿一个数量就重放成本引擎（见 `stock_qty` 注释）。
+    //
+    // 默认只提醒（`negative_stock` 非 `strong`）：现实中「先出库后补入库单」
+    // 「期初没录全」确实存在，拦死会让账**录不进去**，人就会去改数据库——那更危险。
+    // 但必须提醒并写审计，否则这类错永远浮不上来。
+    {
+        let opts = crate::options_of(&tx);
+        let have = crate::business::stock_qty(db, &item, period)?;
+        let after = have - eff;
+        if after.is_negative() {
+            let msg = format!(
+                "{} 库存不足：{} 截至本期结存 {}，本次出库 {}，发完会变成 {}",
+                so.no,
+                item,
+                have.fmt_qty(),
+                eff.fmt_qty(),
+                after.fmt_qty()
+            );
+            db.log(who, "销售", "负库存", &msg)?;
+            if opts.negative_stock.trim() == "strong" {
+                return Err(fincore::FinError::state(format!(
+                    "{}。账套参数「负库存」为强控，已拒绝出库（可改成「只提醒」后放行）",
+                    msg
+                ))
+                .into());
+            }
+        }
+    }
     let ivid = if who.is_empty() {
         None
     } else {
@@ -2637,6 +2672,83 @@ mod tests {
         assert_eq!(stats[0].amount, m("2000"));
     }
 
+    /// 负库存守卫：默认只提醒（写审计），配成 strong 才拒绝出库。
+    ///
+    /// 回归背景：库存 10 件时 99999 件照常发货成功，流水里落一行
+    /// `sale I01 -99999`，结存直接 -99895，接口返回 200、一个字都不提。
+    /// 账上凭空多出几万件负库存，没人知道是哪一步错的。
+    fn neg_stock_fixture(db: &Db) -> (i64, Period, NaiveDate) {
+        let p = Period::new(2026, 1).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        // 期初只有 10 件
+        crate::business::stock_adjust_full(db, p, d, "NEG01", "", m("10"), m("1000"), "期初")
+            .unwrap();
+        let mut so = crate::scm::SalesOrder::new(p, d, "C01", "客户A", "u");
+        so.no = crate::scm::so_next_no(db, p).unwrap();
+        so.lines.push(crate::scm::SoLine {
+            id: 0,
+            so_id: 0,
+            item_code: "NEG01".into(),
+            item_name: "试制件".into(),
+            qty_ordered: m("99999"),
+            qty_shipped: m("0"),
+            unit_price: m("1"),
+            tax_rate: m("0"),
+            amount: m("99999"),
+            tax_amount: m("0"),
+            memo: String::new(),
+        });
+        let id = crate::scm::so_save(db, &mut so).unwrap();
+        crate::scm::so_set_status(db, id, crate::scm::SoStatus::Confirmed).unwrap();
+        (id, p, d)
+    }
+
+    fn set_neg_stock(db: &Db, v: &str) {
+        let mut o = db.options();
+        o.negative_stock = v.to_string();
+        db.set_options(&o).unwrap();
+    }
+
+    #[test]
+    fn negative_stock_warns_by_default_but_lets_through() {
+        let db = mem();
+        let (so_id, p, d) = neg_stock_fixture(&db);
+        // 默认（空串）= 只提醒：必须成功，但要有审计记录指出结存会变负
+        assert_eq!(db.options().negative_stock, "");
+        assert!(so_shipment_all(&db, so_id, p, d, m("99999"), "", "", "u").is_ok());
+        let logs = db.recent_logs(20).unwrap();
+        assert!(
+            logs.iter().any(|l| l.action == "负库存"),
+            "默认档必须留下「负库存」审计记录，否则这类错永远浮不上来"
+        );
+    }
+
+    #[test]
+    fn negative_stock_strong_rejects_shipment() {
+        let db = mem();
+        let (so_id, p, d) = neg_stock_fixture(&db);
+        set_neg_stock(&db, "strong");
+        let err = so_shipment_all(&db, so_id, p, d, m("99999"), "", "", "u")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("库存不足"), "错误要说清原因：{err}");
+        assert!(err.contains("NEG01"), "要点名哪个物料：{err}");
+        assert!(err.contains("强控"), "要说明是账套参数拦的：{err}");
+        // 拒绝时不能留下发货行
+        assert!(crate::scm::so_get(&db, so_id).unwrap().unwrap().lines[0]
+            .qty_shipped
+            .is_zero());
+    }
+
+    #[test]
+    fn negative_stock_strong_allows_when_enough() {
+        let db = mem();
+        let (so_id, p, d) = neg_stock_fixture(&db);
+        set_neg_stock(&db, "strong");
+        // 刚好 10 件 = 结存，可以发（「刚好够」不能被判成不够）
+        assert!(so_shipment_all(&db, so_id, p, d, m("10"), "", "", "u").is_ok());
+    }
+
     #[test]
     fn so_shipment_sums_aggregates_across_orders() {
         let db = mem();
@@ -3739,7 +3851,12 @@ mod tests {
         assert!(rid > 0);
         // 显式 off 同样放行
         set_gate(&db, "off");
-        assert!(so_shipment_all(&db, so_id, p, d, m("4"), "", "", "u").is_ok());
+        let r = so_shipment_all(&db, so_id, p, d, m("4"), "", "", "u");
+        assert!(
+            r.is_ok(),
+            "第二次发货应放行，实际: {:?}",
+            r.err().map(|e| e.to_string())
+        );
     }
 
     #[test]

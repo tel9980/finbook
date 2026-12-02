@@ -1281,8 +1281,18 @@ pub fn period_range_param(
     default_from: fincore::Period,
     default_to: fincore::Period,
 ) -> Result<(fincore::Period, fincore::Period), AppError> {
-    let from = period_param(q.get("from"), default_from)?;
-    let to = period_param(q.get("to"), default_to)?;
+    // 只给了 `?period=YYYYMM` 时，理解为「就这一个期间」，起止都取它。
+    //
+    // 以前 `period` 被完全忽略：用户传 `?period=202602` 却拿到当前期
+    // （2026-01）的报表，界面显示的是「2026-01 至 2026-01」，而 URL 里明明写着
+    // 202602 —— 静默给错数据比报错危险得多。显式的 from/to 仍然优先，二者可以
+    // 混用（from=202601&period=202603 视为 202601..202603）。
+    let anchor = match q.get("period") {
+        Some(raw) if !raw.trim().is_empty() => Some(period_param(Some(raw), default_to)?),
+        _ => None,
+    };
+    let from = period_param(q.get("from"), anchor.unwrap_or(default_from))?;
+    let to = period_param(q.get("to"), anchor.unwrap_or(default_to))?;
     if from > to {
         return Err(AppError::bad_request(format!(
             "起始期间不能晚于结束期间：{} > {}",
@@ -1478,6 +1488,32 @@ mod tests {
         // 两端任一非法 → 400
         assert!(period_range_param(&q(&[("from", "garbage")]), d1, d12).is_err());
         assert!(period_range_param(&q(&[("to", "2026-01-01")]), d1, d12).is_err());
+
+        // 只给 `period=` → 起止都取该期间（以前被完全忽略，静默返回当前期）
+        let got = period_range_param(&q(&[("period", "2026-06")]), d1, d12)
+            .ok()
+            .expect("?period 必须能解析");
+        assert_eq!(
+            got,
+            (
+                fincore::Period::new(2026, 6).unwrap(),
+                fincore::Period::new(2026, 6).unwrap()
+            ),
+            "?period=2026-06 必须是 2026-06..2026-06，而不是静默返回默认区间"
+        );
+        // 显式 from 优先于 period 的起始端，to 仍取 period
+        let got = period_range_param(&q(&[("from", "2026-03"), ("period", "2026-06")]), d1, d12)
+            .ok()
+            .expect("from + period 应能共存");
+        assert_eq!(
+            got,
+            (
+                fincore::Period::new(2026, 3).unwrap(),
+                fincore::Period::new(2026, 6).unwrap()
+            )
+        );
+        // period 非法也要报错，不能当没传
+        assert!(period_range_param(&q(&[("period", "garbage")]), d1, d12).is_err());
         assert!(
             period_range_param(&q(&[("from", "2026-01"), ("to", "2026-01-01")]), d1, d12).is_err()
         );

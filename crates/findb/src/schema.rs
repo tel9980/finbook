@@ -39,7 +39,7 @@ use crate::DbError;
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 64;
+pub const SCHEMA_VERSION: i64 = 65;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -581,7 +581,6 @@ CREATE TABLE IF NOT EXISTS invoice (
     updated_at  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_invoice_kind ON invoice(kind, date);
-CREATE INDEX IF NOT EXISTS idx_invoice_number ON invoice(number);
 
 -- 采购订单
 CREATE TABLE IF NOT EXISTS purchase_order (
@@ -2700,6 +2699,8 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             migrate_v63(conn)?;
             // v64：附件扩到能挂发票（重建表：voucher_id 变可空 + 加 invoice_id）
             migrate_v64(conn)?;
+            // v65：发票号码唯一（历史重号先改名，再建 (kind, number) 唯一索引）
+            migrate_v65(conn)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -2862,6 +2863,59 @@ fn migrate_v57(conn: &Connection) -> Result<(), DbError> {
 ///
 /// 两条 owner 列**最多一条非空**，由 `attach::add_*` 保证；数据库层不设
 /// CHECK —— 老账套里 voucher_id 全有值，加 CHECK 会让重建时 INSERT 全部失败。
+/// v65：发票号码唯一（kind + number 唯一索引），先把历史重号改名腾位。
+///
+/// **为什么现在才加**：号码查重原先只靠应用层（`invoices::insert` 会查
+/// `check_duplicate`），但应用层挡不住并发与「绕过接口直接写库」，而重号发票
+/// 会让进项税多抵一次、成本多算一遍，且**不破坏任何平衡关系**——只能靠号码
+/// 本身发现。加唯一索引是最后一道闸。
+///
+/// **为什么要先改名**：历史账套里可能已经有重号（此前根本没拦）。直接建唯一
+/// 索引会让 `init` 整体失败，账套打不开。所以先把第 2 条起的重号改成
+/// `{原号}-{id}`，并在备注里写明「迁移改号」，让人知道这不是原始票号。
+fn migrate_v65(conn: &Connection) -> Result<(), DbError> {
+    // 幂等判据：唯一索引已存在
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='uidx_invoice_kind_no'",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        return Ok(());
+    }
+    // 1) 历史重号改名：按 id 顺序保留第一条，其余改成「原号-id」
+    let mut rows: Vec<(i64, String, String)> = Vec::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT id, kind, number FROM invoice
+              WHERE id NOT IN (SELECT MIN(id) FROM invoice GROUP BY kind, number)",
+        )?;
+        let it = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for x in it {
+            rows.push(x?);
+        }
+    }
+    for (id, _kind, number) in rows {
+        conn.execute(
+            "UPDATE invoice SET number=?2, memo=trim(memo || ' [迁移改号：原号 ' || ?3 || ']')
+              WHERE id=?1",
+            rusqlite::params![id, format!("{number}-{id}"), number],
+        )?;
+    }
+    // 2) 旧的单列索引换成 (kind, number) 唯一索引
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_invoice_number;
+         CREATE UNIQUE INDEX IF NOT EXISTS uidx_invoice_kind_no ON invoice(kind, number);",
+    )?;
+    Ok(())
+}
+
 fn migrate_v64(conn: &Connection) -> Result<(), DbError> {
     // 幂等判据：invoice_id 这一列在不在（新表必有，老表必无）
     if column_exists(conn, "attachment", "invoice_id")? {

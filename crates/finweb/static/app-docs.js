@@ -264,7 +264,7 @@ async function viewPoDoc(main) {
     } catch (e) { sel.innerHTML = `<option value="">（读取订单失败）</option>`; }
   };
   $("#pd-poid").addEventListener("change", refreshLines);
-  $("#pd-receipt").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const rr = await postJson("/procure/receipt", { po_id: poid(), period: ymm(state.current || ""), date: today(), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast(rr && rr.qc_pending ? "已到货（待检入库，待质检转正后可用）" : "已到货", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
+  $("#pd-receipt").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const rr = await postJson("/procure/receipt", { po_id: poid(), period: ymm(state.current || ""), date: today(), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast(rr && rr.qc_pending ? "已到货（待检入库，待质检转正后可用）" : "已到货", "ok"); if (rr && rr.estimate_hint) toast(rr.estimate_hint, "warn"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
   $("#pd-return").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { await postJson("/procure/return", { po_id: poid(), period: ymm(state.current || ""), date: today(), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast("已退货", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
   $("#pd-pay").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const r = await postJson("/procure/payment", { po_id: poid(), period: ymm(state.current || ""), date: today(), amount: amt(), memo: memo() }); toast(r && r.doc_id ? `已付款，付款单 #${r.doc_id}（待审核，审核后出凭证并自动核销）` : "已付款", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); } catch (e) { toast(e.message, "err"); } });
   load();
@@ -1464,8 +1464,12 @@ async function openOrderEditor(kind, main, id) {
       })),
     };
     try {
-      await api(cfg.base, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      toast("已保存订单", "ok"); closeModal(); rerenderView(cfg.view, main);
+      const saved = await api(cfg.base, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      toast("已保存订单", "ok");
+      // 档案缺失时后端会带 warnings：必须弹出来，否则这张单没有信用额度、
+      // 不进账龄、对账查无此人，却和真实客户长得一模一样。
+      if (saved?.warnings?.length) toast(saved.warnings.join("；"), "warn");
+      closeModal(); rerenderView(cfg.view, main);
     } catch (e) { toast(e.message, "err"); }
   };
 }

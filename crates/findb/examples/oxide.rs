@@ -99,6 +99,7 @@ pub fn build(path: &Path) {
         prepay_gate: String::new(),
         require_audit: false,
         strict_cash: String::new(),
+        negative_stock: String::new(),
         voucher_words: fincore::chart::default_voucher_words(),
         print: Default::default(),
     };

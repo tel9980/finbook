@@ -562,6 +562,7 @@ impl LoginView {
             print: Default::default(),
             // 建账向导里不给「透支强控」开关：默认只提醒，够用且不会把人拦在门外
             strict_cash: String::new(),
+            negative_stock: String::new(),
             voucher_words: fincore::chart::default_voucher_words(),
         };
         // 内置默认管理员 admin（口令 admin123，首次登录强制改密），与 Web 端口径一致

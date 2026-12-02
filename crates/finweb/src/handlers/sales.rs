@@ -1469,6 +1469,17 @@ pub(super) async fn save_so(
     if code.is_empty() {
         return Err(AppError::bad_request("客户编码必填"));
     }
+    // 客户不在档案里 → **建单照常，但必须说出来**。
+    //
+    // 以前完全不查：`customer_code: "GHOST"` 建单直接 200 落库，这张单永远
+    // 收不到钱（没有档案就没有信用额度、没有账龄，对账时查无此人），而报表上
+    // 它和真实客户长得一模一样，谁也不知道错了。
+    //
+    // 但**不能硬拦**：现实里「先开个单、档案回头补」确实存在（尤其老账套刚
+    // 上线、客户档案还没导全），拦死会让人去改数据库，比不拦更危险。而且
+    // 「编码不在档案里」也可能只是编码写错一位。所以：放行 + 明确告警，
+    // 让错误浮到界面上，由人决定是补档案还是改编码。
+    let customer_unknown = findb::auxs::get(db, fincore::AuxKind::Customer, code)?.is_none();
     let name = if req.customer_name.trim().is_empty() {
         code.to_string()
     } else {
@@ -1561,7 +1572,18 @@ pub(super) async fn save_so(
         "ok": true,
         "id": id,
         "total_amount": so.total_amount,
-        "total_tax": so.total_tax
+        "total_tax": so.total_tax,
+        // 客户不在档案里时明确回报，前端弹警告；不要让「查无此人」的订单
+        // 悄悄躺在账里等到对账才发现
+        "customer_unknown": customer_unknown,
+        "warnings": if customer_unknown {
+            vec![format!(
+                "客户 {} 不在客户档案里：这张单没有信用额度、也不进账龄，收付款对账时查不到人。请到「客户档案」补一个",
+                code
+            )]
+        } else {
+            Vec::<String>::new()
+        }
     })))
 }
 

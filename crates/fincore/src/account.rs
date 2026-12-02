@@ -760,6 +760,15 @@ pub struct BookOptions {
     /// 因为手续费先付后补、老账套补期初都可能一时为负，拦死会让人录不进账。
     #[serde(default)]
     pub strict_cash: String,
+    /// 负库存：off/空=只提醒（默认）、strong=出库量超过结存时拒绝。
+    ///
+    /// 判据是「该存货截至本期的结存数量」（移动加权口径，重放全部流水得出），
+    /// 出库量超过结存即为负库存。默认只提醒而不是直接拦：现实中存在
+    /// 「先出库后补入库单」「期初尚未录全」这类暂时为负的情形，拦死会让人
+    /// **录不进账**，反而逼着用户去改数据库。但必须提醒 —— 账上出现负库存
+    /// 基本等于账已经错了（漏录入库、数量记错方向），不提示就永远不会被发现。
+    #[serde(default)]
+    pub negative_stock: String,
     /// 凭证字号方案
     pub voucher_words: Vec<String>,
 }
@@ -823,6 +832,7 @@ impl Default for BookOptions {
             prepay_gate: String::new(),
             print: crate::print::PrintOptions::default(),
             strict_cash: String::new(),
+            negative_stock: String::new(),
             voucher_words: vec!["记".to_string()],
         }
     }

@@ -177,11 +177,20 @@ pub(super) async fn set_unit(
 pub(super) async fn get_inv_aging(
     State(state): State<Arc<WebState>>,
     user: CurrentUser,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::Report)?;
     let db = &user.db;
-    let rows = findb::inventory2::inv_aging(db, current_period(&state, &user))?;
-    Ok(Json(serde_json::json!({ "rows": rows })))
+    // 支持 ?period=YYYYMM：以前固定用当前期间，用户切到「2025年12月」看账龄，
+    // 拿到的却是当前期的账龄，还以为自己在看历史 —— 静默用错期间比报错更糟。
+    let period = q
+        .get("period")
+        .and_then(|s| parse_period(s))
+        .unwrap_or_else(|| current_period(&state, &user));
+    let rows = findb::inventory2::inv_aging(db, period)?;
+    Ok(Json(
+        serde_json::json!({ "rows": rows, "period": period.ymm() }),
+    ))
 }
 
 pub(super) async fn get_abc(
