@@ -41,3 +41,4 @@ node_modules/
 # 本地打的发布包（本机验证交叉编译时生成，别进版本库：CI 的 upload-artifact
 # 会捡 dist/*，本地残留会被当成发布产物一起发出去 —— v1.8.77 就这么误传过一次）
 /dist/
+core

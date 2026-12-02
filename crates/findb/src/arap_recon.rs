@@ -224,11 +224,14 @@ fn map_line(r: &Row) -> rusqlite::Result<Line> {
 }
 
 /// 应收/应付的默认科目
+/// 默认对账科目必须是**末级**：对账要落到具体客户/供应商，
+/// 挂在 1122 这种一级科目上，界面上看到的是「应收账款」而不是某一户，
+/// 与「对方报了数、我按户核对」的实际动作对不上。
 fn default_accounts(kind: &str) -> (&'static str, &'static str) {
     if kind == KIND_AP {
-        ("2202", "220201")
+        ("220201", "220201")
     } else {
-        ("1122", "112201")
+        ("112201", "112201")
     }
 }
 
@@ -279,6 +282,12 @@ pub fn create(
     }
     if chart.get(&post_account).is_none() {
         return Err(fincore::FinError::not_found(format!("科目 {post_account}")).into());
+    }
+    if !chart.is_leaf(&account) {
+        return Err(fincore::FinError::validate(format!(
+            "对账科目 {account} 不是末级科目。对账要按户核对，请选具体往来科目（如 112201 应收账款 / 220201 应付账款）"
+        ))
+        .into());
     }
     if !chart.is_leaf(&post_account) {
         return Err(fincore::FinError::validate(format!(
@@ -1011,7 +1020,11 @@ pub fn seed_from_book(db: &Db, batch_id: i64, who: &str) -> DbResult<usize> {
         .collect();
     let mut n = 0;
     for (code, (_, bal)) in books {
-        if have.contains(&code) || bal.is_zero() {
+        // 预收/预付户的余额是负数：对账明细表只放「对方欠我 / 我欠对方」的正数余额，
+        // 负数户由 `book_only` 单独列出来提醒，不能往明细里灌 —— 灌进去会撞
+        // `upsert_line` 的「对账金额填正数」校验，一张预收就把整批拒掉，
+        // 用户点「按账面列名单」直接 400，一户也拿不到。
+        if have.contains(&code) || bal.is_zero() || bal.is_negative() {
             continue;
         }
         upsert_line(db, batch_id, &code, bal, "按账面预填")?;
@@ -1169,7 +1182,9 @@ mod tests {
         let id = create(&db, KIND_AR, p(), "", "", "", "u").unwrap();
         let b = get_batch(&db, id).unwrap().unwrap();
         assert_eq!(b.kind, KIND_AR);
-        assert_eq!(b.account, "1122");
+        // 默认对账科目必须是末级：挂在 1122 上，界面上看到的是「应收账款」
+        // 而不是某一户，与「对方报了数、我按户核对」的动作对不上
+        assert_eq!(b.account, "112201");
         assert_eq!(b.post_account, "112201");
         assert_eq!(b.status, ST_OPEN);
         assert!(b.title.contains("应收"), "默认批次名要带类型：{}", b.title);
@@ -1327,6 +1342,65 @@ mod tests {
         assert_eq!(c2.diff, Money::ZERO);
         // 再点一次不该重复加
         assert_eq!(seed_from_book(&db, id, "u").unwrap(), 0);
+    }
+
+    /// 预收户的余额是负数。`book_only` 会单列提醒，但**不能**往对账明细里灌，
+    /// 否则 `upsert_line` 的「对账金额填正数」校验会把整批拒掉 —— 一个客户预付了钱，
+    /// 全部客户都拿不到名单，这是很常见也很致命的场景。
+    #[test]
+    fn 按账面列名单跳过预收户而不是整批失败() {
+        let db = mem();
+        ar_for(&db, "C01", 1, "1000");
+        // C02 预收：贷方 3000 → 账面余额 -3000
+        ensure_adjust(&db);
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 12).unwrap();
+        let mut v = Voucher::new(p(), d, "记", 9);
+        v.prepared_by = "u".into();
+        v.push_entry(Entry {
+            debit: m_("3000"),
+            ..Entry::new(1, "660199", "退款")
+        });
+        v.push_entry(Entry {
+            credit: m_("3000"),
+            aux: AuxRef {
+                customer: Some("C02".into()),
+                ..Default::default()
+            },
+            ..Entry::new(2, "112201", "预收")
+        });
+        let vid = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, vid, "u").unwrap();
+
+        let id = create(&db, KIND_AR, p(), "", "", "", "u").unwrap();
+        let n = seed_from_book(&db, id, "u").unwrap();
+        assert_eq!(n, 1, "只该灌 C01 一个正数户，预收的 C02 跳过");
+        let detail = get(&db, id).unwrap().unwrap();
+        assert_eq!(detail.lines.len(), 1);
+        assert_eq!(detail.lines[0].party_code, "C01");
+        // 预收户要在「账面有但没录」里露出来，不能被吞掉
+        let missing = book_only(&db, id).unwrap();
+        assert!(
+            missing
+                .iter()
+                .any(|(code, _, bal)| code == "C02" && bal.is_negative()),
+            "预收户必须出现在 book_only 里提醒用户"
+        );
+    }
+
+    #[test]
+    fn 默认对账科目是末级() {
+        let db = mem();
+        let id = create(&db, KIND_AR, p(), "", "", "", "u").unwrap();
+        let b = get_batch(&db, id).unwrap().unwrap();
+        assert_eq!(b.account, "112201", "默认应是末级应收，不能是一级 1122");
+    }
+
+    #[test]
+    fn 对账科目传非末级要被拦下() {
+        let db = mem();
+        let e = create(&db, KIND_AR, p(), "", "1122", "", "u").unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("末级") && msg.contains("1122"), "实际：{msg}");
     }
 
     #[test]

@@ -1550,8 +1550,8 @@ const MUT = [
     // 按账面列名单把已录的户也覆盖掉：用户辛苦敲的对方金额被账面数冲平，差额全变 0。
     name: "㊾ 按账面列名单覆盖用户已录的数",
     file: "crates/findb/src/arap_recon.rs",
-    from: "        if have.contains(&code) || bal.is_zero() {",
-    to: "        if bal.is_zero() {",
+    from: "        if have.contains(&code) || bal.is_zero() || bal.is_negative() {",
+    to: "        if bal.is_zero() || bal.is_negative() {",
     cmd: ["test", "-p", "findb", "--lib", "arap_recon::tests::按账面列名单只补缺的户"],
   },
   {
@@ -3609,6 +3609,41 @@ const MUT = [
     from: "        \"hint\": if vid.is_some() {",
     to: "        \"hint\": if false {",
     cmd: ["test", "-p", "finweb", "--test", "api", "inventory::count_apply_reports_draft_hint"],
+  },
+  {
+    name: "438 按账面列名单不跳过预收户（一个预收客户就让整批 400，一户也拿不到）",
+    file: "crates/findb/src/arap_recon.rs",
+    from: "        if have.contains(&code) || bal.is_zero() || bal.is_negative() {",
+    to: "        if have.contains(&code) || bal.is_zero() {",
+    cmd: ["test", "-p", "findb", "--lib", "arap_recon::tests::按账面列名单跳过预收户而不是整批失败"],
+  },
+  {
+    name: "439 对账批次默认挂一级科目 1122（界面上看到「应收账款」而不是某一户）",
+    file: "crates/findb/src/arap_recon.rs",
+    from: '        ("112201", "112201")',
+    to: '        ("1122", "112201")',
+    cmd: ["test", "-p", "findb", "--lib", "arap_recon::tests::默认对账科目是末级"],
+  },
+  {
+    name: "440 对账科目不是末级也不拦（对账按户核对落不了地）",
+    file: "crates/findb/src/arap_recon.rs",
+    from: "    if !chart.is_leaf(&account) {",
+    to: "    if false {",
+    cmd: ["test", "-p", "findb", "--lib", "arap_recon::tests::对账科目传非末级要被拦下"],
+  },
+  {
+    name: "441 现金盘点凭证不填银行辅助（1002 科目一律过不了校验）",
+    file: "crates/findb/src/funds.rs",
+    from: "            credit: amt,\n            aux: fund_aux,",
+    to: "            credit: amt,\n            aux: Default::default(),",
+    cmd: ["test", "-p", "findb", "--lib", "funds::tests::cash_count_voucher_fills_bank_aux_on_bank_account"],
+  },
+  {
+    name: "442 现金盘点漏填科目就静默按现金 1001 盘（盘出一张账面 0 的差异凭证）",
+    file: "crates/finweb/src/handlers/funds.rs",
+    from: "    let account = req.account_code.trim().to_string();\n    if account.is_empty() {",
+    to: "    let account = \"1001\".to_string();\n    if false {",
+    cmd: ["test", "-p", "finweb", "--test", "api", "funds::cash_count_rejects_blank_account"],
   },
 ];
 

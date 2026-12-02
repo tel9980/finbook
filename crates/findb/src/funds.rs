@@ -1177,9 +1177,15 @@ pub fn cash_count_voucher(db: &Db, id: i64, who: &str) -> DbResult<i64> {
     };
     v.memo = memo.clone();
     let amt = c.diff.abs();
+    // 盘点科目本身带辅助核算（1002 系挂银行账户），不填过不了记账校验：
+    // 「科目 100201 核算银行账户，必须填写银行账户」。这里必须走
+    // `fund_account_aux`（与收付款单、资金调拨共用一处），否则「现金盘点
+    // 选银行科目就出不了凭证」这种漏检只会在用户点生成凭证时才爆出来。
+    let fund_aux = crate::funds::fund_account_aux(&c.account_code, None);
     if profit {
         v.push_entry(Entry {
             debit: amt,
+            aux: fund_aux,
             ..Entry::new(1, c.account_code.as_str(), memo.as_str())
         });
         v.push_entry(Entry {
@@ -1193,6 +1199,7 @@ pub fn cash_count_voucher(db: &Db, id: i64, who: &str) -> DbResult<i64> {
         });
         v.push_entry(Entry {
             credit: amt,
+            aux: fund_aux,
             ..Entry::new(2, c.account_code.as_str(), memo.as_str())
         });
     }
@@ -2304,6 +2311,65 @@ mod tests {
         };
         cash_count_save(&db, &mut ok).unwrap();
         assert_eq!(ok.book_amount, mon("5000"));
+    }
+
+    /// 回归：盘点的科目是银行账户（1002 系）时，生成的凭证必须给资金腿挂上
+    /// 银行辅助核算，否则记账校验直接拒：「科目 100201 核算银行账户，必须填写
+    /// 银行账户」。收付款单与资金调拨早就走 `fund_account_aux`，现金盘点漏了。
+    #[test]
+    fn cash_count_voucher_fills_bank_aux_on_bank_account() {
+        let db = tmpdb("ccbank");
+        let p = Period::new(2026, 1).unwrap();
+        let d10 = d(2026, 1, 10);
+        // 银行账户进账 5000（已记账）——资金腿必须挂 B01 才存得下
+        let mut v = Voucher::new(
+            p,
+            d10,
+            "记",
+            crate::vouchers::next_no(&db, p, "记").unwrap(),
+        );
+        v.push_entry(fincore::Entry {
+            debit: mon("5000"),
+            aux: fund_account_aux("100201", None),
+            ..fincore::Entry::new(1, "100201", "收款")
+        });
+        v.push_entry(fincore::Entry {
+            credit: mon("5000"),
+            ..fincore::Entry::new(2, "600101", "收入")
+        });
+        let vid = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, vid, "u").unwrap();
+
+        // 盘亏 200：必须有凭证，且银行腿带 bank=B01
+        let mut c = CashCount {
+            id: 0,
+            period: p,
+            date: d(2026, 1, 15),
+            account_code: "100201".into(),
+            book_amount: Money::ZERO,
+            counted: mon("4800"),
+            diff: Money::ZERO,
+            memo: String::new(),
+            voucher_id: None,
+            created_by: "u".into(),
+            created_at: String::new(),
+        };
+        cash_count_save(&db, &mut c).unwrap();
+        assert_eq!(c.book_amount, mon("5000"));
+        assert_eq!(c.diff, mon("-200"));
+
+        let cvid = cash_count_voucher(&db, c.id, "u").expect("银行科目盘亏也要能出凭证");
+        let v = crate::vouchers::get(&db, cvid).unwrap().unwrap();
+        let bank_leg = v
+            .entries
+            .iter()
+            .find(|e| e.account_code == "100201")
+            .expect("应有 100201 这一腿");
+        assert_eq!(
+            bank_leg.aux.bank.as_deref(),
+            Some("B01"),
+            "银行腿必须挂银行辅助核算，否则记账校验会拒"
+        );
     }
 
     #[test]

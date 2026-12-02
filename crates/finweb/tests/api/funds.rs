@@ -2147,3 +2147,97 @@ async fn receipt_audit_gates_on_audit_or_post_permission() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN, "出纳不该能撤审");
 }
+
+/// 盘点必须指定盘哪个资金账户：以前漏填会静默回落「现金 1001」，
+/// 盘出一张「账面 0、差异 = 全部实盘额」的盘盈凭证，谁也不会去核。
+#[tokio::test]
+async fn cash_count_rejects_blank_account() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/funds/cash-counts",
+            &sid,
+            serde_json::json!({ "date": "2026-01-12", "counted": "850", "memo": "漏填科目" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "漏填盘点科目必须拦下，不能默认按现金盘"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("请选择要盘点的资金科目"),
+        "错误文案要说清要选科目：{body}"
+    );
+}
+
+/// 银行科目（1002 系带银行辅助核算）也能生成盘点凭证：
+/// 漏填 aux 时记账校验会报「科目 100201 核算银行账户，必须填写银行账户」。
+#[tokio::test]
+async fn cash_count_voucher_works_on_bank_account() {
+    let (state, _bd, _dir) = test_state();
+    let sid = boss_in_b1(&state).await;
+
+    // 100201 进 5000 已记账
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/vouchers",
+            &sid,
+            serde_json::json!({
+                "id": 0, "period": 202601, "date": "2026-01-10", "word": "记",
+                "no": 81, "attachments": 0, "memo": "银行进账",
+                "entries": [
+                    { "line": 1, "account_code": "100201", "summary": "收款", "debit": "5000", "credit": "0", "aux": { "bank": "B01" } },
+                    { "line": 2, "account_code": "2001", "summary": "借款", "debit": "0", "credit": "5000" }
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    let vid = serde_json::from_str::<serde_json::Value>(&body_string(resp).await).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/vouchers/{vid}/post"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+    // 盘亏 200
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            "/api/funds/cash-counts",
+            &sid,
+            serde_json::json!({
+                "date": "2026-01-12", "account_code": "100201", "counted": "4800", "memo": "银行短款"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let r: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let cid = r["id"].as_i64().unwrap();
+    assert_eq!(money_num(r["diff"].as_str().unwrap()), -200.0);
+
+    let resp = handlers::router(state.clone())
+        .oneshot(authed_post(
+            &format!("/api/funds/cash-counts/{cid}/voucher"),
+            &sid,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "银行科目盘点必须能出凭证：{}",
+        body_string(resp).await
+    );
+}

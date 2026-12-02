@@ -57,7 +57,7 @@ async fn recon_batch_confirm_turns_diff_into_draft_voucher() {
     let sid = boss_in_b1(&state).await;
     mk_ar(&state, &sid, 1, "1000").await;
 
-    // ① 建批次：默认挂 1122 / 112201，状态是对账中
+    // ① 建批次：默认挂末级应收 112201（v1.8.145 起不再是一级 1122），状态是对账中
     let v: serde_json::Value = serde_json::from_str(
         &body_string(
             handlers::router(state.clone())
@@ -73,7 +73,7 @@ async fn recon_batch_confirm_turns_diff_into_draft_voucher() {
     )
     .unwrap();
     let id = v["id"].as_i64().unwrap();
-    assert_eq!(v["batch"]["account"], "1122");
+    assert_eq!(v["batch"]["account"], "112201");
     assert_eq!(v["batch"]["post_account"], "112201");
     assert_eq!(v["batch"]["status"], "open");
     assert_eq!(

@@ -932,11 +932,15 @@ pub(super) async fn save_cash_count(
         chrono::NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
     };
-    let account = if req.account_code.trim().is_empty() {
-        "1001".to_string()
-    } else {
-        req.account_code.trim().to_string()
-    };
+    let account = req.account_code.trim().to_string();
+    if account.is_empty() {
+        // 以前这里静默回落 "1001"，于是漏填科目会盘出一张「账面 0、差异 = 全部
+        // 实盘额」的凭证，而且默认记成现金盘盈，谁也不会去核。盘点必须指定到底
+        // 盘的是哪个资金账户。
+        return Err(AppError::bad_request(
+            "请选择要盘点的资金科目（现金 1001 或某个银行账户）",
+        ));
+    }
     let mut c = findb::funds::CashCount {
         id: req.id,
         period: fincore::Period::from_date(date),
