@@ -240,6 +240,21 @@ pub fn quo_lines(db: &Db, quo_id: i64) -> DbResult<Vec<QuotationLine>> {
 /// - `incl=true` ：`unit_price` 是含税单价   → `total = qty×price`，`tax = round2(total×rate/(1+rate))`，`amount = total − tax`
 ///
 /// 顺序不能反：先除再减会跑出 1 分尾差，发票惯例是税额吸收尾差。
+/// 税率一律用小数（13% 填 0.13），上限卡在 1。
+///
+/// 后端坚决不猜「填 13 是不是 13%」：一旦猜，填 0.13 的人就会被算成 0.13%，
+/// 而填 13 的人被算成 1300%，两种错都只差一个数量级、票面上看不出来。
+/// 与其静默放大一百倍，不如直接报错让人改。
+pub fn check_tax_rate(rate: Money) -> Result<(), fincore::FinError> {
+    if rate.is_negative() || rate > Money::ONE {
+        return Err(fincore::FinError::msg(format!(
+            "税率要填小数（13% 填 0.13），应在 0-1 之间，实际填的是 {}。如果这是百分数，请除以 100",
+            rate.fmt_exact()
+        )));
+    }
+    Ok(())
+}
+
 fn line_split(qty: Money, price: Money, rate: Money, incl: bool) -> (Money, Money, Money) {
     let gross = (qty * price).round2();
     if rate.is_zero() {
@@ -307,6 +322,7 @@ pub fn quo_next_no(db: &Db, period: Period) -> DbResult<String> {
 pub fn quo_save(db: &Db, q: &mut Quotation) -> DbResult<i64> {
     // 明细行先算好行级金额，再汇总单据合计
     for l in q.lines.iter_mut() {
+        check_tax_rate(l.tax_rate)?;
         let (a, t, tot) = line_split(l.qty, l.unit_price, l.tax_rate, l.tax_incl);
         l.amount = a;
         l.tax_amount = t;
@@ -2278,6 +2294,45 @@ mod tests {
     use super::*;
     use crate::tests::mem;
 
+    /// 税率是小数，不是百分数。填 13 必须当场报错 —— 静默算成 1300% 的税额
+    /// 会得到一张票面金额看着"挺合理"、却差一百倍的报价单。
+    #[test]
+    fn tax_rate_above_one_is_rejected() {
+        assert!(check_tax_rate(m("0.13")).is_ok());
+        assert!(check_tax_rate(m("0")).is_ok());
+        assert!(check_tax_rate(m("1")).is_ok());
+        let err = check_tax_rate(m("13")).unwrap_err().to_string();
+        assert!(err.contains("0.13"), "错误提示要给出正确写法：{err}");
+        assert!(err.contains("13"), "错误提示要回显填的值：{err}");
+        assert!(check_tax_rate(m("-0.1")).is_err());
+    }
+
+    /// 报价单存盘这条链也要拦（不能只在界面上拦，API 直连一样能绕过去）。
+    #[test]
+    fn quota_save_rejects_percent_tax_rate() {
+        let db = mem();
+        let p = Period::new(2026, 2).unwrap();
+        let mut q = Quotation {
+            id: 0,
+            no: quo_next_no(&db, p).unwrap(),
+            period: p,
+            date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+            customer_code: "C01".into(),
+            customer_name: "客户A".into(),
+            status: "draft".into(),
+            lines: vec![QuotationLine {
+                item_code: "140501".into(),
+                qty: m("10"),
+                unit_price: m("100"),
+                tax_rate: m("13"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = quo_save(&db, &mut q).unwrap_err().to_string();
+        assert!(err.contains("0.13"), "应提示填小数：{err}");
+    }
+
     #[test]
     fn quotation_flow() {
         let db = mem();
@@ -3825,7 +3880,7 @@ mod tests {
             qty_ordered: m("10"),
             qty_shipped: m("0"),
             unit_price: m("100"),
-            tax_rate: m("13"),
+            tax_rate: m("0.13"),
             amount: m("1000"),
             tax_amount: m("130"),
             memo: String::new(),

@@ -320,6 +320,10 @@ fn main() {
     {
         use findb::business::{stock_insert, StockKind, StockMove};
         let wh = findb::warehouse::default_code(&db).unwrap_or_else(|_| "01".to_string());
+        // 第 3 列是「对应第几张凭证（1 起）」——流水必须挂回凭证：
+        //   · `stock_move.voucher_id` 是「这笔出库的成本已经入过账」的权威依据，
+        //     「结转销售成本」靠它跳过已结转的行（否则同一笔成本会记两遍）；
+        //   · 不挂的话「未生成凭证的业务单据」统计也会把这些流水算成漏账。
         let moves = [
             (
                 "2026-01-05",
@@ -329,6 +333,7 @@ fn main() {
                 "500",
                 "50000",
                 "赊购 A 产品 100 件",
+                1usize,
             ),
             (
                 "2026-01-25",
@@ -338,10 +343,11 @@ fn main() {
                 "450",
                 "-45000",
                 "结转 B 产品销售成本 100 件",
+                7usize,
             ),
         ];
         let mut mn = 0;
-        for (date, kind, item, qty, price, amount, memo) in moves {
+        for (date, kind, item, qty, price, amount, memo, vidx) in moves {
             let mv = StockMove {
                 id: 0,
                 period: p,
@@ -353,7 +359,7 @@ fn main() {
                 qty: m(qty),
                 price: m(price),
                 amount: m(amount),
-                voucher_id: None,
+                voucher_id: ids.get(vidx - 1).copied(),
                 memo: memo.to_string(),
             };
             if stock_insert(&db, &mv).is_ok() {

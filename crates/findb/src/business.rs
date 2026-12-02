@@ -420,6 +420,20 @@ pub struct StockSummary {
 ///
 /// 现在逐存货配置优先，没配的才用全局方法：老账套（无逐存货配置）行为完全不变。
 pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Vec<StockSummary>> {
+    stock_summary_inner(db, period, method, false)
+}
+
+/// `stock_summary` 的内核。
+///
+/// `only_unposted = true` 时只统计**还没挂凭证**的销售出库行（`voucher_id IS NULL`）——
+/// 这是「结转销售成本」要用的口径：已经结转过（流水已指向某张凭证）的行再算一遍，
+/// 就是同一笔成本记两次。收发存报表用 `false`（它要的是本期全部发生额）。
+fn stock_summary_inner(
+    db: &Db,
+    period: Period,
+    method: CostMethod,
+    only_unposted: bool,
+) -> DbResult<Vec<StockSummary>> {
     let mut items = stock_items(db)?;
     items.sort();
     let mut out = Vec::new();
@@ -478,6 +492,7 @@ pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Ve
             let out_qty: Money = this_period
                 .iter()
                 .filter(|r| r.qty.is_negative() && r.kind == StockKind::Sale)
+                .filter(|r| !only_unposted || r.voucher_id.is_none())
                 .map(|r| r.qty.abs())
                 .sum();
             // 期初结存金额（含历史调整）
@@ -510,6 +525,7 @@ pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Ve
                 for r in this_period
                     .iter()
                     .filter(|r| r.qty.is_negative() && r.kind == StockKind::Sale)
+                    .filter(|r| !only_unposted || r.voucher_id.is_none())
                 {
                     stock_update_amount(
                         db,
@@ -569,7 +585,12 @@ pub fn stock_summary(db: &Db, period: Period, method: CostMethod) -> DbResult<Ve
                     r.amount
                 };
             } else if r.kind == StockKind::Sale {
-                // 结转口径：仅销售出库计入发出量/成本并回写（非销售出库不进 6401）
+                // 结转口径：仅销售出库计入发出量/成本并回写（非销售出库不进 6401）。
+                // `only_unposted`（结转销售成本）时跳过已挂凭证的行，否则同一笔
+                // 出库会被结转两次、GL 里记两遍主营业务成本。
+                if only_unposted && r.voucher_id.is_some() {
+                    continue;
+                }
                 s.out_qty += r.qty.abs();
                 let c = cost.unwrap_or(Money::ZERO);
                 s.out_amount += c;
@@ -616,31 +637,49 @@ pub fn stock_cost_voucher(
     // 事务外回写一旦后续保存凭证失败（如已结账被拒），成本已被悄悄改掉。
     // 同一连接上直接执行也在事务内，`stock_summary`/`save_in` 无需改成 tx 版本。
     let tx = db.write_tx()?;
-    let sum = stock_summary(db, period, method)?;
+    // 只结转**还没挂凭证**的销售出库行。
+    //
+    // 早先这里汇总本期全部 sale 行，防重又只认 memo 文案 —— 手工做过结转
+    // （memo 为空）或已按其它单据结转过的出库行会被再算一遍，同一笔成本在
+    // GL 里记两次（实测 I02 已手工结转 45000，再结转后 gl_value -90000
+    // 而 stock_value -45000，对账凭空多出 45000 差异）。
+    // 现在按 `stock_move.voucher_id` 判定，这才是「这笔出库有没有结转过」
+    // 的权威依据（memo 是给人看的，不是给程序判断的）。
+    let sum = stock_summary_inner(db, period, method, true)?;
     let total: Money = sum.iter().map(|s| s.out_amount).sum();
     if total.is_zero() {
+        // 分清两种「没有可结转金额」：
+        //   ①本期压根没有销售出库 → 正常，不生成凭证
+        //   ②有销售出库但都已挂凭证 → 是重复结转，必须报错（否则用户以为
+        //     自己点成功了，实际上什么都没做）
+        let any_sale: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM stock_move WHERE period=?1 AND kind='sale' AND qty<0",
+            [period.ymm()],
+            |r| r.get(0),
+        )?;
+        if any_sale > 0 {
+            return Err(fincore::FinError::state(
+                "本期销售出库成本已全部结转，请勿重复结转（如需重做请先作废原结转凭证）",
+            )
+            .into());
+        }
         return Ok(None);
     }
     // 回写目标先在事务内读好；取号 + 存凭证 + 回写流水原子提交，
     // 避免"凭证已存、回写一半"的半成品（save 自带事务，跨事务拆分必留窗口）。
-    let out_ids: Vec<i64> = stock_list(db, period)?
-        .iter()
-        .filter(|m| m.qty.is_negative())
-        .map(|m| m.id)
-        .collect();
+    // 只回写本次真正参与汇总的行 —— 已挂凭证的行不能被改指到新凭证，
+    // 否则原凭证会失去戳记，「未生成凭证的业务单据」统计也会失真。
+    let out_ids: Vec<i64> = {
+        let mut st = tx.prepare(
+            "SELECT id FROM stock_move \
+             WHERE period=?1 AND kind='sale' AND qty<0 AND voucher_id IS NULL ORDER BY biz_date, id",
+        )?;
+        let rows = st
+            .query_map(rusqlite::params![period.ymm()], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
     let no = crate::vouchers::next_no_of(&tx, period, "记")?;
-    // 防重：同期间已有未作废的「结转销售成本」凭证 → 拒绝重复结转
-    let dup: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM voucher WHERE period=?1 AND memo='结转销售成本' AND status<>'void'",
-        [period.ymm()],
-        |r| r.get(0),
-    )?;
-    if dup > 0 {
-        return Err(fincore::FinError::state(
-            "本期已生成销售成本结转凭证，请勿重复结转（如需重做请先作废原凭证）",
-        )
-        .into());
-    }
     let mut v = Voucher::new(period, date, "记", no);
     v.prepared_by = who.to_string();
     v.source = VoucherSource::Business;
@@ -2901,5 +2940,98 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].end_qty, m("70"));
         assert_eq!(rows[0].adjust, m("0"));
+    }
+
+    /// 回归：结转销售成本**不得把已挂凭证的出库行再结转一次**。
+    ///
+    /// 实测事故：demo 账套里 I02 的出库已由手工凭证结转过（stock_move.voucher_id
+    /// 指向那张凭证），再点「结转销售成本」又把它汇总了一遍，GL 里 I02 记了两次
+    /// 45000 —— `gl_value -90000` / `stock_value -45000`，对账凭空多出 45000。
+    /// 根因是汇总不看 voucher_id、防重只认 memo 文案。
+    #[test]
+    fn cost_voucher_skips_rows_already_vouchered() {
+        let db = tmpdb("costdup");
+        let p = Period::new(2026, 1).unwrap();
+        stock_insert(&db, &mv(p, d(2026, 1, 5), StockKind::Purchase, "100", "10")).unwrap();
+        let done = stock_insert(&db, &mv(p, d(2026, 1, 12), StockKind::Sale, "-40", "0")).unwrap();
+        let fresh = stock_insert(&db, &mv(p, d(2026, 1, 20), StockKind::Sale, "-10", "0")).unwrap();
+
+        // 模拟「第一行已由另一张凭证结转」：给它挂一个凭证号（并写回负金额）
+        db.conn()
+            .execute(
+                "UPDATE stock_move SET voucher_id=999, amount='-400' WHERE id=?1",
+                [done],
+            )
+            .unwrap();
+
+        let vid = stock_cost_voucher(
+            &db,
+            p,
+            p.last_day(),
+            CostMethod::MovingAverage,
+            "6401",
+            "140501",
+            "u",
+        )
+        .unwrap()
+        .expect("还有一行没结转，应生成凭证");
+        let v = crate::vouchers::get(&db, vid).unwrap().unwrap();
+        assert_eq!(
+            v.debit_total(),
+            m("100"),
+            "只结转没挂凭证的那一行（10×10=100），不能把已结转的 40 件再算一遍"
+        );
+        // 已挂凭证的行必须仍指向原凭证，不能被改指到新凭证
+        let still: Option<i64> = db
+            .conn()
+            .query_row(
+                "SELECT voucher_id FROM stock_move WHERE id=?1",
+                [done],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still, Some(999), "已结转的行不能被改指到新凭证");
+        let now: Option<i64> = db
+            .conn()
+            .query_row(
+                "SELECT voucher_id FROM stock_move WHERE id=?1",
+                [fresh],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(now, Some(vid), "本次结转的行要挂上新凭证");
+    }
+
+    /// 全部销售出库都已结转时，再点结转必须报错，不能静默返回「没单可结」。
+    #[test]
+    fn cost_voucher_refuses_when_everything_already_posted() {
+        let db = tmpdb("costdup2");
+        let p = Period::new(2026, 1).unwrap();
+        stock_insert(&db, &mv(p, d(2026, 1, 5), StockKind::Purchase, "100", "10")).unwrap();
+        stock_insert(&db, &mv(p, d(2026, 1, 20), StockKind::Sale, "-10", "0")).unwrap();
+        stock_cost_voucher(
+            &db,
+            p,
+            p.last_day(),
+            CostMethod::MovingAverage,
+            "6401",
+            "140501",
+            "u",
+        )
+        .unwrap()
+        .expect("首次应生成");
+
+        let err = stock_cost_voucher(
+            &db,
+            p,
+            p.last_day(),
+            CostMethod::MovingAverage,
+            "6401",
+            "140501",
+            "u",
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("已全部结转"), "重复结转要明确报错：{msg}");
     }
 }

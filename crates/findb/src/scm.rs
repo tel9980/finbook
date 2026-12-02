@@ -440,6 +440,10 @@ pub fn so_next_no(db: &Db, period: Period) -> DbResult<String> {
 }
 
 pub fn po_save(db: &Db, po: &mut PurchaseOrder) -> DbResult<i64> {
+    // 与销售订单同一条口径：税率是小数（13% 填 0.13），超过 1 一律视为填错。
+    for l in &po.lines {
+        crate::sales::check_tax_rate(l.tax_rate)?;
+    }
     let tx = db.write_tx()?;
     po.total_amount = po.lines.iter().map(|l| l.amount).sum();
     po.total_tax = po.lines.iter().map(|l| l.tax_amount).sum();
@@ -985,6 +989,11 @@ pub fn po_received_gross(po: &PurchaseOrder, received_qty: Money) -> Money {
 }
 
 pub fn so_save(db: &Db, so: &mut SalesOrder) -> DbResult<i64> {
+    // 税率口径先卡死：低于 0 或高于 1 一定是把百分数当小数填了（13 而不是 0.13）。
+    // 不在这里拦，下游会静默算成 1300% 的税额，而票面金额看起来仍然"合理"。
+    for l in &so.lines {
+        crate::sales::check_tax_rate(l.tax_rate)?;
+    }
     so.total_amount = so.lines.iter().map(|l| l.amount).sum();
     so.total_tax = so.lines.iter().map(|l| l.tax_amount).sum();
     // 信用控制（对标金蝶）：非草稿/非作废订单校验客户信用额度（辅助档案 props.credit_limit，0=不限）。
@@ -1983,6 +1992,36 @@ mod tests {
         assert_eq!(sos.len(), 1);
         assert_eq!(sos[0].lines.len(), 2, "销售订单两条明细都要回来");
         assert_eq!(sos[0].lines[1].item_code, "140502");
+    }
+
+    /// 销售订单存盘前也要卡税率口径：API 直连传 13 不能算出 1300% 的税额。
+    #[test]
+    fn so_save_rejects_percent_tax_rate() {
+        let db = crate::tests::mem();
+        let p = Period::new(2026, 1).unwrap();
+        let mut so = SalesOrder::new(
+            p,
+            NaiveDate::from_ymd_opt(2026, 1, 7).unwrap(),
+            "C001",
+            "客户甲",
+            "u1",
+        );
+        so.no = so_next_no(&db, p).unwrap();
+        so.lines.push(SoLine {
+            id: 0,
+            so_id: 0,
+            item_code: "140501".into(),
+            item_name: "成品".into(),
+            qty_ordered: m("10"),
+            qty_shipped: Money::ZERO,
+            unit_price: m("100"),
+            tax_rate: m("13"),
+            amount: m("1000"),
+            tax_amount: m("13000"),
+            memo: String::new(),
+        });
+        let err = so_save(&db, &mut so).unwrap_err().to_string();
+        assert!(err.contains("0.13"), "应提示填小数：{err}");
     }
 
     /// 工作台趋势按期间批量汇总，不逐期拉整表（防 N+1 回潮）。

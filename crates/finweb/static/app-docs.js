@@ -304,6 +304,24 @@ function renderWorkbench(wb) {
     </div>${warns}`;
 }
 
+// 税率口径：界面一律填百分数（13），后端一律存小数（0.13）。
+// 这两个函数是全文件唯一的换算处 —— 报价单和订单编辑器都调它们，
+// 谁也别自己再写一遍 /100，否则改一处漏一处，两边就会算出不同的税额。
+function pctToDec(v) {
+  const s = String(v == null ? "" : v).replace(/,/g, "").trim();
+  if (s === "") return "";
+  const n = Number(s);
+  if (!Number.isFinite(n)) return s;
+  return String(Math.round(n * 10000) / 1000000);
+}
+function decToPct(v) {
+  const s = String(v == null ? "" : v).replace(/,/g, "").trim();
+  if (s === "") return "";
+  const n = Number(s);
+  if (!Number.isFinite(n)) return s;
+  return String(Math.round(n * 1000000) / 10000);
+}
+
 async function viewSoDoc(main) {
   const period = encodeURIComponent(state.current || "");
   const QUO_STATUS = { draft: "草稿", approved: "已审批", converted: "已转订单", cancelled: "已作废" };
@@ -650,7 +668,9 @@ async function viewSoDoc(main) {
         ...l,
         qty: moneyStr(l.qty),
         unit_price: moneyStr(l.unit_price),
-        tax_rate: moneyStr(l.tax_rate),
+        // 界面按百分数填（13），后端一律收小数（0.13）。在这里换一次，
+        // 后端那条 check_tax_rate 只负责拦住外部直连 API 传错口径。
+        tax_rate: pctToDec(l.tax_rate),
         round_to: moneyStr(l.round_to) || "0.01",
       }));
       if (!lines.length) { toast("至少一行要有物料编码", "err"); return; }
@@ -678,6 +698,7 @@ async function viewSoDoc(main) {
         round_mode: row.round_mode || "", round_to: row.round_to || "0.01",
         status: row.status, lines: (row.lines || []).map((l) => ({ ...l })),
       };
+      quo.lines.forEach((l) => { l.tax_rate = decToPct(l.tax_rate); });
       if (!quo.lines.length && row.item_code) {
         quo.lines = [{ item_code: row.item_code, item_name: row.item_name, spec: row.spec, calc_unit: row.calc_unit, process: row.process, qty: row.qty, unit_price: row.unit_price, tax_rate: "", tax_incl: false }];
       }
@@ -1368,12 +1389,12 @@ async function openOrderEditor(kind, main, id) {
     item_code: l.item_code || "", item_name: l.item_name || "",
     qty_ordered: String(l.qty_ordered != null ? l.qty_ordered : "1"),
     unit_price: String(l.unit_price != null ? l.unit_price : "0"),
-    tax_rate: String(l.tax_rate != null ? l.tax_rate : "0.13"),
+    tax_rate: decToPct(l.tax_rate != null ? l.tax_rate : "0.13"),
     qty_shipped: String(l.qty_shipped != null ? l.qty_shipped : "0"),
     qty_received: String(l.qty_received != null ? l.qty_received : "0"),
     memo: l.memo || "",
   }));
-  const blank = { item_code: "", item_name: "", qty_ordered: "1", unit_price: "0", tax_rate: "0.13", qty_shipped: "0", qty_received: "0", memo: "" };
+  const blank = { item_code: "", item_name: "", qty_ordered: "1", unit_price: "0", tax_rate: "13", qty_shipped: "0", qty_received: "0", memo: "" };
   if (!lines.length) lines = [{ ...blank }];
   const mask = modal(`
     <h3>${id ? `编辑订单 ${esc(ord.no || "")}` : (kind === "so" ? "新建销售订单" : "新建采购订单")}</h3>
@@ -1384,7 +1405,7 @@ async function openOrderEditor(kind, main, id) {
       <label>备注 <input id="oe-memo" value="${esc(ord.memo)}" style="width:120px" /></label>
     </div>
     <table class="grid" id="oe-tbl">
-      <thead><tr><th>存货编码 *</th><th>名称</th><th class="num">数量</th><th class="num">单价(不含税)</th><th class="num">税率</th><th class="num">行金额</th><th></th></tr></thead>
+      <thead><tr><th>存货编码 *</th><th>名称</th><th class="num">数量</th><th class="num">单价(不含税)</th><th class="num">税率%</th><th class="num">行金额</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
     <button class="btn ghost sm" id="oe-add">+ 增加明细行</button>
@@ -1396,7 +1417,7 @@ async function openOrderEditor(kind, main, id) {
     let a = 0, t = 0;
     lines.forEach((l) => {
       a += (parseFloat(l.qty_ordered) || 0) * (parseFloat(l.unit_price) || 0);
-      t += (parseFloat(l.qty_ordered) || 0) * (parseFloat(l.unit_price) || 0) * (parseFloat(l.tax_rate) || 0);
+      t += (parseFloat(l.qty_ordered) || 0) * (parseFloat(l.unit_price) || 0) * (parseFloat(l.tax_rate) || 0) / 100;
     });
     $("#oe-t-amt", mask).textContent = a.toFixed(2);
     $("#oe-t-tax", mask).textContent = t.toFixed(2);
@@ -1459,7 +1480,7 @@ async function openOrderEditor(kind, main, id) {
       memo: $("#oe-memo", mask).value.trim(),
       lines: clean.map((l) => ({
         item_code: l.item_code.trim(), item_name: l.item_name.trim(),
-        qty_ordered: l.qty_ordered, unit_price: l.unit_price, tax_rate: l.tax_rate,
+        qty_ordered: l.qty_ordered, unit_price: l.unit_price, tax_rate: pctToDec(l.tax_rate),
         qty_shipped: l.qty_shipped, qty_received: l.qty_received, memo: l.memo,
       })),
     };

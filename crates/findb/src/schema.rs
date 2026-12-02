@@ -39,7 +39,7 @@ use crate::DbError;
 /// **只核对表名、不核对列**。给老表加列时 `CREATE TABLE IF NOT EXISTS` 不生效，
 /// 唯一出路就是让 `init` 走进迁移分支。漏了这一步：全新账套一切正常（DDL 里
 /// 已含新列），只有**升级上来的旧账套**会在第一次用到新列时报 no such column。
-pub const SCHEMA_VERSION: i64 = 65;
+pub const SCHEMA_VERSION: i64 = 66;
 
 /// 建表语句
 const DDL: &str = r#"
@@ -398,7 +398,8 @@ CREATE TABLE IF NOT EXISTS asset_impairment (
     asset_id    INTEGER NOT NULL REFERENCES fixed_asset(id) ON DELETE CASCADE,
     period      INTEGER NOT NULL,
     amount      TEXT NOT NULL DEFAULT '0',
-    memo        TEXT NOT NULL DEFAULT ''
+    memo        TEXT NOT NULL DEFAULT '',
+    voucher_id  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_imp ON asset_impairment(asset_id);
 
@@ -2701,6 +2702,7 @@ pub fn init(conn: &Connection) -> Result<(), DbError> {
             migrate_v64(conn)?;
             // v65：发票号码唯一（历史重号先改名，再建 (kind, number) 唯一索引）
             migrate_v65(conn)?;
+            migrate_v66(conn)?;
             // ↓↓↓ 引用 MIGRATE_V35 新增列的索引一律放这里 ↓↓↓
             //
             // 两条教训，都是生产事故级的：
@@ -2873,6 +2875,20 @@ fn migrate_v57(conn: &Connection) -> Result<(), DbError> {
 /// **为什么要先改名**：历史账套里可能已经有重号（此前根本没拦）。直接建唯一
 /// 索引会让 `init` 整体失败，账套打不开。所以先把第 2 条起的重号改成
 /// `{原号}-{id}`，并在备注里写明「迁移改号」，让人知道这不是原始票号。
+/// v66：`asset_impairment` 增加 `voucher_id`。
+///
+/// 固定资产减值过去只记一张明细表、**不出凭证** —— 于是「1603 固定资产减值准备」
+/// 永远没有贷方，清理资产时按 `impairment_sum` 去借 1603 就把它借成了借方余额，
+/// 资产减值损失（6701）也从未进过利润表。金额虽然算得对，账却是错的。
+/// 加这一列让减值与凭证一一对应；老数据留 NULL，由 `backfill` 决定是否补凭证。
+fn migrate_v66(conn: &Connection) -> Result<(), DbError> {
+    if column_exists(conn, "asset_impairment", "voucher_id")? {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE asset_impairment ADD COLUMN voucher_id INTEGER;")?;
+    Ok(())
+}
+
 fn migrate_v65(conn: &Connection) -> Result<(), DbError> {
     // 幂等判据：唯一索引已存在
     let exists: i64 = conn.query_row(

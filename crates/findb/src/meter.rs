@@ -142,6 +142,9 @@ impl Reading {
             return Ok((gross, Money::ZERO));
         }
         let r = Money::parse(rate).map_err(|_| format!("税率「{rate}」不是数字"))?;
+        // 与销售/报价同一条口径：税率是小数（13% 填 0.13）。填 13 会被当成 1300%，
+        // 不含税变成含税的 1/14，金额看着还是"一笔钱"，错得很安静。
+        crate::sales::check_tax_rate(r).map_err(|e| e.to_string())?;
         let one = Money::parse("1").map_err(|_| "1 解析失败".to_string())?;
         let divisor = one.checked_add(r).ok_or("税率过大")?;
         if divisor.is_zero() {
@@ -535,6 +538,17 @@ mod tests {
         );
         let (net, tax) = got.split().unwrap();
         assert_eq!((net + tax).fmt_money(), "1,518.44", "拆税后必须回到含税");
+    }
+
+    /// 税率填成百分数（13 而不是 0.13）必须在录入时就拒绝，
+    /// 不能留到结转那天把进项税算到 1300%。
+    #[test]
+    fn percent_tax_rate_is_rejected_on_add() {
+        let db = mem();
+        let p = Period::new(2026, 11).unwrap();
+        let mut r = reading(p, KIND_ELECTRIC, "100", "1.2", "13");
+        let err = add(&db, &mut r, "u1").unwrap_err().to_string();
+        assert!(err.contains("0.13"), "应提示填小数：{err}");
     }
 
     /// 没填用量也没填金额的空白行要拒绝：这种行结转时会变成零金额凭证

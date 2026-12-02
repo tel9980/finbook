@@ -868,16 +868,95 @@ pub fn categories(db: &Db) -> DbResult<Vec<String>> {
     Ok(rows)
 }
 
-/// 资产减值：记录减值金额
+/// 资产减值：记录减值金额，**并同事务生成减值凭证**。
+///
+/// 借 6701 资产减值损失 / 贷 1603 固定资产减值准备。
+///
+/// 早先这里只往 `asset_impairment` 插一行、不出凭证，结果：
+///   · 1603 从来没有贷方 —— 清理资产时按 `impairment_sum` 去借 1603，
+///     直接把它借成**借方余额**（实测资产负债表上「固定资产」栏出现 -56,900）；
+///   · 6701 资产减值损失从未进过利润表，减值根本没影响当期损益。
+/// 金额算得对、账却是错的，而且对账表看不出来（它只比原值与累计折旧）。
+///
+/// `memo` 里已指定日期时用 `period.last_day()`，与折旧/清理凭证口径一致。
 pub fn impair(db: &Db, asset_id: i64, period: Period, amount: Money, memo: &str) -> DbResult<i64> {
     if amount.is_zero() {
         return Err(fincore::FinError::msg("减值金额不能为 0").into());
     }
-    db.conn().execute(
-        "INSERT INTO asset_impairment(asset_id,period,amount,memo) VALUES(?1,?2,?3,?4)",
-        rusqlite::params![asset_id, period.ymm(), crate::money_param(amount), memo],
+    let a = match get(db, asset_id)? {
+        Some(a) => a,
+        None => return Err(fincore::FinError::not_found("资产卡片").into()),
+    };
+    if a.status == AssetStatus::Disposed {
+        return Err(fincore::FinError::state("该卡片已清理，不能再计提减值").into());
+    }
+    // 减值不能让账面净值变成负数：原值 - 已提折旧 - 已减值 - 本次减值 >= 0
+    let accum = accum_at_conn(db.conn(), asset_id, period)?;
+    let prior = impairment_sum(db, asset_id)?;
+    let room = a.original_value - accum - prior;
+    if amount > room {
+        return Err(fincore::FinError::validate(format!(
+            "减值 {} 超过可减值空间 {}（原值 {} − 累计折旧 {} − 已减值 {}），请核对金额",
+            amount.fmt_money(),
+            room.fmt_money(),
+            a.original_value.fmt_money(),
+            accum.fmt_money(),
+            prior.fmt_money()
+        ))
+        .into());
+    }
+    let chart = crate::accounts::chart(db)?;
+    let tx = db.write_tx()?;
+    let word = db
+        .voucher_words()
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "记".to_string());
+    let no = crate::vouchers::next_no_of(&tx, period, &word)?;
+    let summary = if memo.trim().is_empty() {
+        format!("计提资产减值 {} {}", a.code, a.name)
+    } else {
+        format!("计提资产减值 {} {}：{}", a.code, a.name, memo.trim())
+    };
+    let mut v = Voucher::new(period, period.last_day(), word, no);
+    v.prepared_by = who_of(memo);
+    v.source = VoucherSource::Business;
+    v.memo = summary.clone();
+    let mut e1 = Entry::new(1, "6701", &summary);
+    e1.debit = amount;
+    v.push_entry(e1);
+    let mut e2 = Entry::new(2, "1603", &summary);
+    e2.credit = amount;
+    fill_dep_aux(&chart, &mut e2, "1603", &a.dept)?;
+    v.push_entry(e2);
+    v.renumber();
+    let vid = crate::vouchers::save_in(&tx, &mut v)?;
+    tx.execute(
+        "INSERT INTO asset_impairment(asset_id,period,amount,memo,voucher_id) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![asset_id, period.ymm(), crate::money_param(amount), memo, vid],
     )?;
-    Ok(db.conn().last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    crate::log_on(
+        &tx,
+        "系统",
+        "固定资产",
+        "资产减值",
+        &format!(
+            "{} {} 金额 {} 凭证#{}",
+            a.code,
+            a.name,
+            amount.fmt_money(),
+            vid
+        ),
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// 减值凭证的制单人占位：`impair` 没有 `who` 参数（历史签名），
+/// 由 HTTP 层在调用后再写一条带真实用户的审计日志，这里只落一个中性标记。
+fn who_of(_memo: &str) -> String {
+    "系统".to_string()
 }
 
 pub fn impairment_sum(db: &Db, asset_id: i64) -> DbResult<Money> {
@@ -1340,6 +1419,57 @@ mod tests {
         assert_eq!(next_code(&db).unwrap(), "GD0001");
         insert(&db, &asset("GD0001", "1000", 12)).unwrap();
         assert_eq!(next_code(&db).unwrap(), "GD0002");
+    }
+
+    /// 减值必须出凭证：借 6701 资产减值损失 / 贷 1603 固定资产减值准备。
+    ///
+    /// 回归：早先减值只插 `asset_impairment` 一行不出凭证，1603 永远没有贷方，
+    /// 清理时借 1603 变成借方余额、6701 从未进过利润表（实测「固定资产」栏
+    /// 显示 -56,900）。
+    #[test]
+    fn impairment_writes_a_voucher() {
+        let db = tmpdb("impv");
+        let id = insert(&db, &asset("GD0001", "10000", 60)).unwrap();
+        let p = Period::new(2026, 2).unwrap();
+        impair(&db, id, p, Money::parse("2000").unwrap(), "减值测试").unwrap();
+
+        // 减值记录要挂上凭证号，便于追溯
+        let vid: Option<i64> = db
+            .conn()
+            .query_row(
+                "SELECT voucher_id FROM asset_impairment WHERE asset_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let vid = vid.expect("减值记录必须挂着凭证号");
+        // `list` 只返回表头，分录要单独 get
+        let v = crate::vouchers::get(&db, vid).unwrap().expect("凭证应存在");
+        assert!(
+            v.memo.contains("资产减值"),
+            "凭证摘要应标明减值：{}",
+            v.memo
+        );
+        let dr = v.entries.iter().find(|e| e.account_code == "6701").unwrap();
+        assert_eq!(dr.debit, Money::parse("2000").unwrap(), "借 6701 减值损失");
+        let cr = v.entries.iter().find(|e| e.account_code == "1603").unwrap();
+        assert_eq!(
+            cr.credit,
+            Money::parse("2000").unwrap(),
+            "贷 1603 固定资产减值准备"
+        );
+    }
+
+    /// 减值不得超过「原值 − 累计折旧 − 已减值」，否则净值会变负。
+    #[test]
+    fn impairment_rejects_more_than_net_value() {
+        let db = tmpdb("impcap");
+        let id = insert(&db, &asset("GD0001", "10000", 60)).unwrap();
+        let p = Period::new(2026, 2).unwrap();
+        impair(&db, id, p, Money::parse("6000").unwrap(), "").unwrap();
+        let err = impair(&db, id, p, Money::parse("5000").unwrap(), "").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("超过可减值空间"), "应拦住超额减值：{msg}");
     }
 
     #[test]

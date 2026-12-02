@@ -138,7 +138,7 @@ async fn consign_delivery_links_sales_order_progress() {
                     "item_name": "客户来料",
                     "qty_ordered": "100",
                     "unit_price": "10",
-                    "tax_rate": "13",
+                    "tax_rate": "0.13",
                 }]
             }),
         ))
