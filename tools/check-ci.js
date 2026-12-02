@@ -759,11 +759,27 @@ console.log(`mutate-rust：${rustList.cases.length} 条变异，全部仍能在�
     );
     bad++;
   }
-  const waitsCi = /actions\/workflows\/ci\.yml\/runs\?head_sha=/.test(relSrc);
+  // 「等它绿」这一步是门禁本身，删了就等于谁都能发版。两种实现都认：
+  //   ① 服务端过滤 `.../ci.yml/runs?head_sha=...`
+  //   ② 拉全量列表后在客户端按 head_sha 匹配（v1.8.144 起改用它，见下条）
+  const waitsCi =
+    /actions\/workflows\/ci\.yml\/runs\?head_sha=/.test(relSrc) ||
+    (/actions\/workflows\/ci\.yml\/runs\?per_page=/.test(relSrc) &&
+      /select\(\.head_sha ==/.test(relSrc));
   if (!waitsCi) {
     console.log(
       "FAIL release.yml 不再等同一 SHA 的 CI 变绿 —— " +
         "\n     测试可以删（CI 跑过了），但「等它绿」这一步是门禁本身，删了就等于谁都能发版。"
+    );
+    bad++;
+  }
+  // 别再用服务端 head_sha 过滤：v1.8.144 实测它对刚推上去的新提交恒返回 0 条
+  // （CI 18 个 job 全绿，Release 却白等 90 分钟把 tag 判废），必须客户端匹配。
+  if (/actions\/workflows\/ci\.yml\/runs\?head_sha=/.test(relSrc)) {
+    console.log(
+      "FAIL release.yml 又用服务端 head_sha 过滤找 CI run 了 —— " +
+        "\n     这个过滤对新提交不可靠（实测恒返回 0 条），会让发版白等到超时、tag 作废。" +
+        "\n     改成拉 per_page=100 的全量列表，再用 jq 客户端按 .head_sha 匹配。"
     );
     bad++;
   }

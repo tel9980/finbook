@@ -55,16 +55,26 @@ jobs:
           # 的那片要 20 分钟，加上排队与冷缓存，整条 CI 见到过 42 分钟。窗口不够
           # 的结果不是"等一会儿再发"，而是这次 tag 直接作废（发布产物一件都没出）。
           # 超时仍然拒绝发布，只是把"没跑完"和"跑挂了"分开：没跑完就多等。
+          #
+          # ⚠️ 不要用「按提交 SHA 过滤运行列表」的那个查询参数（head_sha）。
+          # v1.8.144 实测：带这个参数的查询对旧提交恒返回 1 条，对刚推上去的新提交
+          # 恒返回 0 条（带 branch 的列表里也缺这一条，但不过滤的全量列表里有），
+          # 于是 CI 明明 18 个 job 全绿，这里却一直打印"尚未找到 CI run"，白等
+          # 90 分钟后把 tag 判废。GitHub 的列表索引对新 run 不可靠。
+          #
+          # 改成拉全量列表后**在客户端按 head_sha 匹配**（列表按创建时间倒序，
+          # 新 run 一定在前 100 条里）。语义与原来完全一致：只看 ci.yml，
+          # 同一提交有多次运行就取最新那次。
           for i in $(seq 1 180); do
-            run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&per_page=1")
-            count=$(echo "$run" | jq '.workflow_runs | length')
-            if [ "$count" -eq 0 ]; then
+            run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?per_page=100" \
+              --jq "[.workflow_runs[] | select(.head_sha == \"${COMMIT_SHA}\")] | sort_by(.created_at) | last")
+            if [ -z "$run" ] || [ "$run" = "null" ]; then
               echo "尚未找到 CI run（${i}/180），等待…"
               sleep 30
               continue
             fi
-            status=$(echo "$run" | jq -r '.workflow_runs[0].status')
-            conclusion=$(echo "$run" | jq -r '.workflow_runs[0].conclusion // ""')
+            status=$(echo "$run" | jq -r '.status')
+            conclusion=$(echo "$run" | jq -r '.conclusion // ""')
             echo "CI status=$status conclusion=$conclusion（${i}/180）"
             if [ "$status" = "completed" ]; then
               if [ "$conclusion" = "success" ]; then
