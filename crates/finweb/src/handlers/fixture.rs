@@ -112,14 +112,14 @@ pub(super) async fn list_tool_moves(
 
 /// 保存一条收发记录（领用/归还/报废都在这里做余额校验）
 pub(super) async fn save_tool_move(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<ToolMoveReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::ProductionOps)?;
     let db = &user.db;
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?

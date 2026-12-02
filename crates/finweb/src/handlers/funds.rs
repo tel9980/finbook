@@ -195,14 +195,14 @@ pub(super) async fn save_loan(
 
 /// 结清融资（body 可选指定结清日期；findb 同事务自动生成还本凭证）
 pub(super) async fn loan_settle(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
-    let today = chrono::Local::now().date_naive();
+    let today = super::today_in(super::current_period(&state, &user));
     let date = if body.is_empty() {
         today
     } else {
@@ -312,7 +312,7 @@ pub(super) async fn list_checks(
 
 /// 支票登记簿新增/修改（备查簿，不入账）
 pub(super) async fn save_check(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<CheckReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -322,7 +322,7 @@ pub(super) async fn save_check(
         return Err(AppError::bad_request("支票号必填"));
     }
     let issued_date = if req.issued_date.is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(&req.issued_date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -397,14 +397,14 @@ pub(super) async fn list_advances(
 
 /// 新增/修改借支单（建单即 approved；支付/核销走独立端点）
 pub(super) async fn save_advance(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<AdvanceReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let date = if req.date.is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -453,14 +453,15 @@ pub(super) async fn save_advance(
 
 /// 支付借支（body 可选 {date}，默认今天）；同事务生成支付凭证
 pub(super) async fn pay_advance(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
-    let date = opt_body_date(&body)?.unwrap_or_else(|| chrono::Local::now().date_naive());
+    let date = opt_body_date(&body)?
+        .unwrap_or_else(|| super::today_in(super::current_period(&state, &user)));
     let vid = findb::funds::advance_pay(db, id, date, user.username())?;
     db.log(
         user.username(),
@@ -476,7 +477,7 @@ pub(super) async fn pay_advance(
 
 /// 核销借支（body: {expense_account, expense_amount, date?}）；同事务生成核销凭证
 pub(super) async fn settle_advance(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
     body: axum::body::Bytes,
@@ -493,7 +494,7 @@ pub(super) async fn settle_advance(
     let date = match req.date {
         Some(s) => chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?,
-        None => chrono::Local::now().date_naive(),
+        None => super::today_in(super::current_period(&state, &user)),
     };
     let expense_account = if req.expense_account.trim().is_empty() {
         "660201".to_string()
@@ -919,14 +920,14 @@ pub(super) async fn list_cash_counts(
 
 /// 新增/修改现金盘点：账面余额与差异由服务端按资金日报（按日）口径重算
 pub(super) async fn save_cash_count(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<CashCountReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let date = if req.date.is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -1008,14 +1009,14 @@ pub(super) async fn list_cash_shifts(
 
 /// 新建交班单：快照当日现金/银行结存、在库票据、未日清账户（服务端计算）
 pub(super) async fn create_cash_shift(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<CashShiftReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::CashierSign)?;
     let db = &user.db;
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -1115,14 +1116,14 @@ pub(super) async fn list_receipts(
 
 /// 新增收付款单：同事务生成资金凭证 + FIFO 自动核销（对标金蝶收款单/付款单）
 pub(super) async fn create_receipt(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<ReceiptCreateReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let date = if req.date.is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -1175,14 +1176,14 @@ pub(super) async fn list_transfers(
 
 /// 新增资金调拨单：只落草稿单据；凭证在「审核」时生成（对标金蝶录单 → 审核）
 pub(super) async fn create_transfer(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<TransferCreateReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let date = if req.date.is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?

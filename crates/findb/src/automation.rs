@@ -225,8 +225,17 @@ pub fn fx_adjust(
                 Money::ZERO
             },
             aux: AuxRef::from_key(&l.aux_key),
+            // 只带币种、**不带原币金额**。
+            //
+            // 期末重估改的是本位币计价，外币余额一分不动：1000 美元永远是 1000
+            // 美元，变的只是它折成多少人民币。原来这里写了
+            // `amount_for: Some(l.foreign.abs())`，等于把整个原币余额又记了一遍，
+            // 记账后 `fx_calc` 按 `amount_for` 汇总就拿到 2000 美元，下一次试算
+            // 差 7350、再调再翻倍，汇兑损益越滚越大——而借贷同增，试算平衡照样平，
+            // 光看试算表发现不了。留 `currency` 是为了下一期还能把这笔重估额
+            // 算进账面余额（`fx_calc` 有 `currency IS NOT NULL` 的过滤）。
             currency: Some(l.currency.clone()),
-            amount_for: Some(l.foreign.abs()),
+            amount_for: None,
             ..Entry::new(i, &l.account_code, "期末调汇")
         });
         total += l.diff;
@@ -915,6 +924,62 @@ mod tests {
         let v2 = crate::vouchers::get(&db, vid).unwrap().unwrap();
         assert!(v2.balanced());
         assert_eq!(v2.debit_total(), Money::parse("200").unwrap());
+    }
+
+    /// 调汇之后原币余额不能变 —— 这是这条链最容易写错、也最致命的一处。
+    ///
+    /// 期末重估改的是本位币计价，1000 美元永远是 1000 美元。原实现给调汇分录
+    /// 写了 `amount_for = 原币余额`，等于把原币又记一遍：记账后下一次试算
+    /// 拿到 2000 美元、差额 7350，再调再翻倍，汇兑损益一轮比一轮大。
+    /// 因为借贷同增，试算平衡照样平——只看试算表永远发现不了。
+    #[test]
+    fn fx_adjust_keeps_foreign_balance_unchanged() {
+        let db = tmpdb("fxkeep");
+        let p = Period::new(2026, 1).unwrap();
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+
+        let mut v = Voucher::new(p, d, "记", 1);
+        v.push_entry(Entry {
+            debit: Money::parse("7200").unwrap(),
+            credit: Money::ZERO,
+            aux: AuxRef {
+                customer: Some("C01".into()),
+                ..Default::default()
+            },
+            currency: Some("USD".into()),
+            rate: Some(Money::parse("7.2").unwrap().inner()),
+            amount_for: Some(Money::parse("1000").unwrap()),
+            ..Entry::new(1, "112201", "出口销售")
+        });
+        v.push_entry(Entry {
+            debit: Money::ZERO,
+            credit: Money::parse("7200").unwrap(),
+            ..Entry::new(2, "600101", "出口销售")
+        });
+        let id = crate::vouchers::save(&db, &mut v).unwrap();
+        crate::vouchers::post(&db, id, "p").unwrap();
+
+        fx_set(&db, p, "USD", Money::parse("7.35").unwrap()).unwrap();
+        let before = fx_calc(&db, p).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].foreign, Money::parse("1000").unwrap());
+        assert_eq!(before[0].diff, Money::parse("150").unwrap());
+
+        // 生成并记账调汇凭证
+        let vid = fx_adjust(&db, p, d, FX_GAIN_ACCOUNT, "u").unwrap().unwrap();
+        crate::vouchers::post(&db, vid, "u").unwrap();
+
+        // 关键：原币余额必须还是 1000，差额必须归零。
+        // 如果调汇分录带了 amount_for，这里会变成 foreign=2000 / diff=7350。
+        let after = fx_calc(&db, p).unwrap();
+        assert!(
+            after.is_empty(),
+            "调汇后再试算应当没有差额，实际：{:?}",
+            after
+                .iter()
+                .map(|l| (l.foreign.fmt_money(), l.diff.fmt_money()))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// 没维护期末汇率时不能出凭证 —— 宁可什么都不做，也不要留一张 0 元调汇凭证。

@@ -133,11 +133,25 @@ pub fn receipt_create(
     let period = Period::from_date(date);
     let receipt = kind == "receipt";
     let tx = db.write_tx()?;
-    let doc_no = format!(
+    // 单号到秒。同一秒内连开两张会撞号（实测两张都是 SK261203001821），
+    // 而表上没有唯一索引兜着，等于两张单共用一个号——打印、对账、找单都会错人。
+    // 这里在事务内查重后顺延 -2、-3……，代价是一次索引查找。
+    let prefix = format!(
         "{}{}",
         if receipt { "SK" } else { "FK" },
         chrono::Local::now().format("%y%m%d%H%M%S")
     );
+    let mut doc_no = prefix.clone();
+    let mut seq = 1;
+    while tx.query_row(
+        "SELECT COUNT(*) FROM receipt_doc WHERE no=?1",
+        [&doc_no],
+        |r| r.get::<_, i64>(0),
+    )? > 0
+    {
+        seq += 1;
+        doc_no = format!("{prefix}-{seq}");
+    }
     tx.execute(
         "INSERT INTO receipt_doc(no,period,date,kind,fund_account,party,bank,cross_party,cross_amount,amount,memo,created_by,created_at,status)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'draft')",
@@ -477,6 +491,63 @@ mod tests {
     }
     fn d(y: i32, mo: u32, dd: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, mo, dd).unwrap()
+    }
+
+    /// 同一秒连开两张单，单号不能撞。
+    ///
+    /// 表上没有 `no` 的唯一索引，单号又只精确到秒——两张单共用一个号，打印、
+    /// 对账、按号找单都会认错人，而且完全无声。
+    #[test]
+    fn receipt_numbers_do_not_collide_within_one_second() {
+        let db = mem();
+        let day = d(2026, 1, 5);
+        let a = receipt_create(
+            &db,
+            "receipt",
+            day,
+            "100201",
+            "C01",
+            "",
+            "",
+            Money::ZERO,
+            m("1"),
+            "",
+            "u",
+        )
+        .unwrap();
+        let b = receipt_create(
+            &db,
+            "receipt",
+            day,
+            "100201",
+            "C01",
+            "",
+            "",
+            Money::ZERO,
+            m("1"),
+            "",
+            "u",
+        )
+        .unwrap();
+        let c = receipt_create(
+            &db,
+            "payment",
+            day,
+            "100201",
+            "S01",
+            "",
+            "",
+            Money::ZERO,
+            m("1"),
+            "",
+            "u",
+        )
+        .unwrap();
+        let no = |id: i64| receipt_get(&db, id).unwrap().unwrap().no;
+        let (na, nb, nc) = (no(a), no(b), no(c));
+        assert_ne!(na, nb, "两张收款单撞号：{na}");
+        assert_ne!(na, nc, "收款与付款单撞号：{na}");
+        assert_ne!(nb, nc);
     }
 
     /// 期初挂账：借应收（debit=true）或贷应付（debit=false），并记账

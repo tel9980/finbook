@@ -31,14 +31,15 @@ pub(super) async fn estimate_status(
 }
 
 pub(super) async fn settle_estimate(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::OrderOps)?;
     let db = &user.db;
-    let today = chrono::Local::now().date_naive();
+    // 暂估冲回要出凭证，日期必须落在工作期间内（补上月账时今天可能已跨月）
+    let today = super::today_in(super::current_period(&state, &user));
     let date = if body.is_empty() {
         today
     } else {
@@ -435,8 +436,13 @@ pub(super) async fn save_po(
     } else {
         req.supplier_name.trim().to_string()
     };
-    let mut po =
-        findb::scm::PurchaseOrder::new(period, order_date(&req.date), code, &name, user.username());
+    let mut po = findb::scm::PurchaseOrder::new(
+        period,
+        order_date(&req.date, period),
+        code,
+        &name,
+        user.username(),
+    );
     po.id = req.id;
     po.memo = req.memo;
     po.status = po_status_parse(&req.status)?;

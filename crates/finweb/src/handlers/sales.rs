@@ -1485,8 +1485,13 @@ pub(super) async fn save_so(
     } else {
         req.customer_name.trim().to_string()
     };
-    let mut so =
-        findb::scm::SalesOrder::new(period, order_date(&req.date), code, &name, user.username());
+    let mut so = findb::scm::SalesOrder::new(
+        period,
+        order_date(&req.date, period),
+        code,
+        &name,
+        user.username(),
+    );
     so.id = req.id;
     so.memo = req.memo;
     so.status = so_status_parse(&req.status)?;

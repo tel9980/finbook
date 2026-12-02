@@ -61,11 +61,14 @@ fn statuses_json() -> serde_json::Value {
         .collect::<Vec<_>>())
 }
 
-/// 日期：留空 = 今天（界面上默认填今天，接口也要容忍不填）
-fn date_or_today(s: &str) -> Result<NaiveDate, AppError> {
+/// 日期：留空 = 工作期间内的一天（今天在期间内就用今天，否则用期末）。
+///
+/// 原来写死「今天」：补上月账时今天已跨月，返工单就落在期间外，
+/// 期间列表里查不到，等于录进去看不见。
+fn date_or_today(s: &str, period: Period) -> Result<NaiveDate, AppError> {
     let t = s.trim();
     if t.is_empty() {
-        return Ok(chrono::Local::now().date_naive());
+        return Ok(super::today_in(period));
     }
     NaiveDate::parse_from_str(t, "%Y-%m-%d")
         .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))
@@ -110,13 +113,14 @@ pub(super) async fn get_rework(
 
 /// 新建/修改返工单
 pub(super) async fn save_rework(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<ReworkReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::ProductionOps)?;
     let db = &user.db;
-    let date = date_or_today(&req.date)?;
+    let period = super::current_period(&state, &user);
+    let date = date_or_today(&req.date, period)?;
     let mut o = if req.id > 0 {
         findb::rework::get(db, req.id)?
             .ok_or_else(|| AppError::not_found(format!("返工单 {} 不存在", req.id)))?

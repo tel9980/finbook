@@ -236,7 +236,7 @@ pub(super) async fn save_asset_count(
         current_period(&state, &user)
     };
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(period)
     } else {
         NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?

@@ -1378,6 +1378,23 @@ fn check_password(state: &WebState, pwd: &str) -> Result<(), AppError> {
     state.policy().check(pwd).map_err(AppError::bad_request)
 }
 
+/// 单据/凭证默认日期：**必须落在工作期间里**。
+///
+/// 原来很多地方写的是 `chrono::Local::now().date_naive()`——会话工作期间是
+/// 2026-02、今天是 2026-12-03，凭证日期就落在期间外，保存直接被校验拦下：
+/// 「凭证日期 2026-12-03 与所属期间 2026年02期 不一致」。
+/// 做账的人几乎永远在补上月、上上月的账，所以这个组合是常态而不是边界情况，
+/// 结果就是坏账计提这类功能在非当月账套里完全用不了。
+/// 规则：今天落在期间内就用今天，否则用该期间最后一天。
+fn today_in(period: Period) -> NaiveDate {
+    let today = chrono::Local::now().date_naive();
+    if period.contains(today) {
+        today
+    } else {
+        period.last_day()
+    }
+}
+
 fn current_period(state: &WebState, user: &CurrentUser) -> Period {
     let ymm = user
         .token
@@ -2520,13 +2537,14 @@ struct OrderLineInput {
     memo: String,
 }
 
-/// 订单日期：缺省今天（非法值回退今天，不让单据失败）
-fn order_date(s: &str) -> NaiveDate {
+/// 订单日期：缺省落在工作期间内（非法值也回退到期间内，不让单据失败）。
+///
+/// 原实现缺省「今天」：补上月账时单据日期跨月，期间列表按 period 过滤就查不到。
+fn order_date(s: &str, period: Period) -> NaiveDate {
     if s.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        today_in(period)
     } else {
-        NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-            .unwrap_or_else(|_| chrono::Local::now().date_naive())
+        NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").unwrap_or_else(|_| today_in(period))
     }
 }
 
@@ -2587,9 +2605,10 @@ struct MrpDemandDto {
 
 // ---- 生产订单：下达 / 开工 / 领料 / 完工入库 + BOM（工厂链「业务单据同步凭证」） ----
 
-fn prod_act_date(s: &str) -> chrono::NaiveDate {
-    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-        .unwrap_or_else(|_| chrono::Local::now().date_naive())
+/// 生产动作日期：留空或非法时落在工作期间内（领料/完工/委外加工费都要出凭证，
+/// 日期跨月会被凭证校验直接拒）。
+fn prod_act_date(s: &str, period: Period) -> chrono::NaiveDate {
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").unwrap_or_else(|_| today_in(period))
 }
 
 // ---- MPS 主生产计划 / 粗排 / 细排（链6） ----
@@ -3606,7 +3625,24 @@ async fn sheet_upload(mut multipart: axum::extract::Multipart) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod security_regression_tests {
-    use super::{backup_belongs_to, csv_escape};
+    use super::{backup_belongs_to, csv_escape, today_in};
+    use fincore::Period;
+
+    /// 单据默认日期必须落在工作期间内——否则凭证校验会以
+    /// 「凭证日期与所属期间不一致」拒掉，坏账计提这类功能在补上月的账套里
+    /// 直接不可用。这里同时钉住两个分支。
+    #[test]
+    fn default_date_always_falls_inside_the_period() {
+        let p = Period::from_ymm(202602);
+        let d = today_in(p);
+        assert!(p.contains(d), "默认日期 {} 落在 {} 之外", d, p.label(),);
+        // 期间最后一天也必须被 contains 认，不能差一天
+        assert!(p.contains(p.last_day()));
+        assert!(!p.contains(p.last_day().succ_opt().unwrap()));
+        // 闰年 2 月：last_day 不能算成 28 号之后再溢出
+        let leap = Period::from_ymm(202402);
+        assert!(leap.contains(today_in(leap)));
+    }
 
     #[test]
     fn backup_name_must_match_key_exactly() {

@@ -428,14 +428,15 @@ pub(super) async fn manual_settle_endpoint(
 /// 通用往来互抵：跨往来单位 / 跨科目（代收代付、三方抵账）。
 /// 自动生成一张过渡凭证把两边接上，再各自核销。
 pub(super) async fn cross_settle_endpoint(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<SettleCrossReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let amount = parse_money_checked(&req.amount)?;
+    // 互抵要出过渡凭证，日期必须落在工作期间内
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -478,14 +479,14 @@ pub(super) async fn list_offsets(
 
 /// 新增往来对冲单：只落草稿单据；凭证与两端 FIFO 核销在「审核」时生成
 pub(super) async fn create_offset(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<OffsetCreateReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let date = if req.date.is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -1115,7 +1116,8 @@ pub(super) async fn bad_debt_provision_endpoint(
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let period = current_period(&state, &user);
-    let date = chrono::Local::now().date_naive();
+    // 日期必须落在工作期间内，否则凭证校验直接拒（做账几乎总在补上月）
+    let date = super::today_in(period);
     match findb::settle::bad_debt_provision_voucher(db, period, date, user.username())? {
         Some(id) => {
             db.log(
@@ -1232,14 +1234,14 @@ pub(super) async fn list_dunnings(
 
 /// 生成催款单：按客商快照未核销分录 + 往来期初（服务端计算，无欠款拒绝）
 pub(super) async fn create_dunning(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<DunningReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let db = &user.db;
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -1788,14 +1790,15 @@ pub(super) async fn get_claim(
 
 /// 落地认领：跨客户的那几条会自动出过渡凭证（并记账）
 pub(super) async fn post_claim(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Json(req): Json<ClaimApplyReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::VoucherNew)?;
     let account = claim_account(&user, Some(&req.account))?;
+    // 认领会出过渡凭证，日期必须落在工作期间内
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        super::today_in(super::current_period(&state, &user))
     } else {
         chrono::NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?

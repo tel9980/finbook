@@ -490,14 +490,15 @@ pub(super) async fn finish_prod_op(
 /// 委外加工费确认：借 500102 生产成本-直接人工 / 贷 应付科目（供应商辅助）；
 /// 金额并入该订单人工要素，完工时随 140501 结转（委外=生产的变体，全链复用）。
 pub(super) async fn outsource_fee_ep(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
     Json(req): Json<OutsourceFeeReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::ProductionOps)?;
     let db = &user.db;
-    let date = prod_act_date(&req.date);
+    let period = current_period(&state, &user);
+    let date = prod_act_date(&req.date, period);
     let amount = parse_money_checked(&req.amount)?;
     let ticket = findb::outsource::Ticket::parse(&req.ticket).map_err(AppError::bad_request)?;
     let vid = findb::manufacturing::outsource_fee_with_ticket(
@@ -599,7 +600,7 @@ pub(super) async fn create_prod_ep(
         id: 0,
         no: String::new(),
         period,
-        date: prod_act_date(&req.date),
+        date: prod_act_date(&req.date, period),
         item_code: code.to_string(),
         item_name: code.to_string(),
         planned_qty: qty,
@@ -757,7 +758,7 @@ pub(super) async fn list_prod_changes(
 
 /// 工序检验（仅生产中订单；不合格必选处置；报废同步扣减计划量）
 pub(super) async fn prod_qc_ep(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     user: CurrentUser,
     Path(id): Path<i64>,
     Json(req): Json<ProdQcReq>,
@@ -768,7 +769,8 @@ pub(super) async fn prod_qc_ep(
         return Err(AppError::not_found("生产订单不存在"));
     }
     let date = if req.date.trim().is_empty() {
-        chrono::Local::now().date_naive()
+        // 报检记录挂在工作期间上，跨月补录时不能用今天
+        super::today_in(super::current_period(&state, &user))
     } else {
         NaiveDate::parse_from_str(req.date.trim(), "%Y-%m-%d")
             .map_err(|_| AppError::bad_request("日期格式应为 YYYY-MM-DD"))?
@@ -839,7 +841,7 @@ pub(super) async fn prod_issue_ep(
             "该订单已领过料（累计 {issued} 笔流水）：按单限额只允许领料一次，补料走退料/人工调整"
         )));
     }
-    let date = prod_act_date(&req.date);
+    let date = prod_act_date(&req.date, order.period);
     let rows =
         findb::manufacturing::prod_issue_materials(db, id, date, order.period, user.username())?;
     let total: Money = rows.iter().map(|(_, _, a)| *a).sum();
@@ -896,7 +898,7 @@ pub(super) async fn prod_complete_ep(
             "完工数量必须大于 0（或订单已全部完工）",
         ));
     }
-    let date = prod_act_date(&req.date);
+    let date = prod_act_date(&req.date, order.period);
     let move_id =
         findb::manufacturing::prod_complete(db, id, date, order.period, qty, user.username())?;
     db.log(

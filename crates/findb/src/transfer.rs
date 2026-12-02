@@ -144,7 +144,19 @@ pub fn transfer_create(
     }
     let period = Period::from_date(date);
     let tx = db.write_tx()?;
-    let doc_no = format!("DB{}", chrono::Local::now().format("%y%m%d%H%M%S"));
+    // 同 receipt_create：单号只到秒，同秒连开两张会撞号（表上无唯一索引）。
+    let prefix = format!("DB{}", chrono::Local::now().format("%y%m%d%H%M%S"));
+    let mut doc_no = prefix.clone();
+    let mut seq = 1;
+    while tx.query_row(
+        "SELECT COUNT(*) FROM fund_transfer WHERE no=?1",
+        [&doc_no],
+        |r| r.get::<_, i64>(0),
+    )? > 0
+    {
+        seq += 1;
+        doc_no = format!("{prefix}-{seq}");
+    }
     tx.execute(
         "INSERT INTO fund_transfer(no,period,date,from_account,to_account,bank,amount,memo,created_by,created_at,status)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'draft')",
@@ -285,6 +297,18 @@ mod tests {
     }
     fn d(y: i32, mo: u32, dd: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, mo, dd).unwrap()
+    }
+
+    /// 同一秒连开两张调拨单，单号不能撞（表上无唯一索引）。
+    #[test]
+    fn transfer_numbers_do_not_collide_within_one_second() {
+        let db = mem();
+        let day = d(2026, 1, 5);
+        let a = transfer_create(&db, day, "100201", "100202", "", m("1"), "", "u").unwrap();
+        let b = transfer_create(&db, day, "100201", "100202", "", m("2"), "", "u").unwrap();
+        let na = transfer_get(&db, a).unwrap().unwrap().no;
+        let nb = transfer_get(&db, b).unwrap().unwrap().no;
+        assert_ne!(na, nb, "两张调拨单撞号：{na}");
     }
 
     /// 审核出凭证：借 转入 / 贷 转出，两腿辅助核算各按账户规则取（银行挂 B01）。

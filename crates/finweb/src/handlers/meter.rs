@@ -116,7 +116,7 @@ pub(super) async fn add_meter(
         parse_period(&req.period)
             .ok_or_else(|| AppError::bad_request(format!("账期「{}」格式不对", req.period)))?
     };
-    let date = prod_act_date(&req.date);
+    let date = prod_act_date(&req.date, period);
     let mut r = findb::meter::Reading {
         kind: if req.kind.trim().is_empty() {
             findb::meter::KIND_ELECTRIC.to_string()
@@ -176,7 +176,7 @@ pub(super) async fn close_meter(
         parse_period(&req.period)
             .ok_or_else(|| AppError::bad_request(format!("账期「{}」格式不对", req.period)))?
     };
-    let date = prod_act_date(&req.date);
+    let date = prod_act_date(&req.date, period);
     let kind = if req.kind.trim().is_empty() {
         None
     } else {
