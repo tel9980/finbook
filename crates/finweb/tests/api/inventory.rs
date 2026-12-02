@@ -1567,7 +1567,7 @@ async fn count_apply_reports_draft_hint() {
     // 凭证确实是草稿：状态未被自动改成 posted
     let vid = r["voucher_id"].as_i64().expect("应出凭证");
     let resp = handlers::router(state.clone())
-        .oneshot(authed_get(&format!("/api/vouchers"), &sid))
+        .oneshot(authed_get("/api/vouchers", &sid))
         .await
         .unwrap();
     let b = body_string(resp).await;
