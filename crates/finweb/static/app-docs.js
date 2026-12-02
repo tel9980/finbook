@@ -307,9 +307,12 @@ function renderWorkbench(wb) {
 // 税率口径：界面一律填百分数（13），后端一律存小数（0.13）。
 // 这两个函数是全文件唯一的换算处 —— 报价单和订单编辑器都调它们，
 // 谁也别自己再写一遍 /100，否则改一处漏一处，两边就会算出不同的税额。
+// 界面按百分数填（13 = 13%），后端一律收小数（0.13）。
+// 空值必须返回 "0" 而不是 ""：后端的 Money 反序列化不接受空串，
+// 少这一个字符整张单据就 422 存不进去（E2E 报价单用例就是这么挂的）。
 function pctToDec(v) {
   const s = String(v == null ? "" : v).replace(/,/g, "").trim();
-  if (s === "") return "";
+  if (s === "") return "0";
   const n = Number(s);
   if (!Number.isFinite(n)) return s;
   return String(Math.round(n * 10000) / 1000000);
