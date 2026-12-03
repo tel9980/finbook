@@ -16,6 +16,12 @@ ignore = [
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
 
+    # RUSTSEC-2026-0628（calamine 0.38 的 .xls/.xlsb/.ods 解析 panic + 无界分配，CVSS 7.5）。
+    # **已升级到 calamine 0.39 消除**，此处不留 ignore —— 但记一笔「这一支的攻击面」：
+    # findb/imports.rs 的 parse_xlsx 只处理 .xlsx（走 zip 读结构），.xls/.xlsb/.ods
+    # 交给 calamine 的 open_workbook_auto_from_rs。用户上传的是自己公司的进销存台帐，
+    # 但上传入口对外，仍按「不可信输入」对待，能升就升。
+    #
     # RUSTSEC-2026-0367 / 0368 / 0369 — zip 2.4.2 与 0.6.6（findb 直接依赖 /
     # rust_xlsxwriter 0.80 in finui / rust_xlsxwriter 0.15 in findb 传入）
     # "提取归档时保留 SUID/SGID 位 / 符号链接指向解压目录之外"。

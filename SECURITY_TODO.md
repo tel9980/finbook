@@ -109,6 +109,7 @@
   lopdf（仅写不读）、quick-xml 0.30（被 accesskit/zbus 上游锁死）、zbus/zvariant 系未维护（已并入 zbus 6.0）、
   zip 的 4 条（0367/0368/0369/**0429**——全仓无 `extract()` 调用，补丁需 zip >= 9；calamine 这一支已于 2026-11 升到 zip 9.3.0，其余实例被 rust_xlsxwriter 0.15/0.80 锁在旧版）。
   2026-11 新增 0429 时实测：`grep -rn '\.extract(' crates` 无命中。
+- 2026-12 依赖加固：calamine 0.38→0.39（**RUSTSEC-2026-0628**：crafted `.xls` / `.xlsb` / `.ods` 触发 panic 与无界分配，CVSS 7.5。这三类格式正是交给 calamine 的 `open_workbook_auto_from_rs` 解析的，导入入口对外，攻击面可达 → 直接升级，不写忽略）。连带新增 `cfb 0.16` / `fnv 1.0` 两个小依赖；zip 9.3.0 保持不变，其余四条 zip 忽略仍因 rust_xlsxwriter 锁旧版而保留。
 - 2026-11 依赖加固：calamine 0.36→0.38（CFB/OLE2 解析畸形输入 panic/OOM，RUSTSEC-2026-0436，xls 导入攻击面可达故升级而非忽略；连带 zip 8.6→9.3.0、quick-xml 0.42）；zip 那四条忽略仍因 rust_xlsxwriter 0.15/0.80 锁旧版而保留。
 - 2026-09 依赖加固：rust_decimal 1.42→1.43（rkyv 0.7 可选边移出锁，RUSTSEC-2026-0235 消除）；calamine 0.26→0.36（quick-xml 0.31 移除，xlsx 导入攻击面修复，RUSTSEC-2026-0194/0195 可达实例消除）。
 - 本地验证：fincore 99 / findb 172+21+7 / finweb 54 全部通过（2026-09）。
