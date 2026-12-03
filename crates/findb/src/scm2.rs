@@ -43,10 +43,56 @@ pub(crate) fn estimate_account(db: &Db, item: &str) -> String {
             }
         }
     }
-    match crate::accounts::chart(db) {
-        Ok(ch) if ch.get(item).is_some() => item.to_string(),
-        _ => db.options().biz_accounts.material.clone(),
+    if let Ok(ch) = crate::accounts::chart(db) {
+        if ch.get(item).is_some() {
+            return item.to_string();
+        }
     }
+    // 档案没配、编码也不是科目时，看这个物料**此刻实际挂在哪个存货科目**上。
+    // 账套只有一个 `biz_accounts.material`，可产成品、半成品、原材料本来就分科目放；
+    // 一路回退到 material 的话，盘亏一件产成品会贷 140301（原材料），
+    // 140301 平白出现贷方余额、140501 又没减 —— 辅助核算按 item 汇总看不出，
+    // 但科目余额表上「原料及主要材料」方向反了，对账体检直接报异常。
+    if let Some(acc) = account_holding_item(db, item) {
+        return acc;
+    }
+    db.options().biz_accounts.material.clone()
+}
+
+/// 该物料当前余额最大的存货科目（只认 `has_qty` 的科目）。
+///
+/// `aux_json` 里 item 是 JSON 字段，用 LIKE 粗筛后必须反序列化再比一次：
+/// 物料编码 I1 与 I10 在字符串前缀上会串。
+fn account_holding_item(db: &Db, item: &str) -> Option<String> {
+    let pattern = format!("%\"item\":\"{item}\"%");
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT account_code, aux_json, debit, credit FROM voucher_entry WHERE aux_json LIKE ?1")
+        .ok()?;
+    let mut sums: std::collections::BTreeMap<String, Money> = std::collections::BTreeMap::new();
+    let rows = stmt
+        .query_map([&pattern], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()?;
+    for (code, aj, d, c) in rows.flatten() {
+        let aux: fincore::AuxRef = serde_json::from_str(&aj).unwrap_or_default();
+        if aux.item.as_deref() != Some(item) {
+            continue;
+        }
+        let v = Money::parse_or_zero(&d) - Money::parse_or_zero(&c);
+        *sums.entry(code).or_insert(Money::ZERO) += v;
+    }
+    let ch = crate::accounts::chart(db).ok()?;
+    sums.into_iter()
+        .filter(|(code, v)| !v.is_zero() && ch.get(code).map(|a| a.has_qty).unwrap_or(false))
+        .max_by_key(|(_, v)| v.abs())
+        .map(|(code, _)| code)
 }
 
 /// 暂估分录（条目）：数量科目带数量/单价（与金额自洽）、启用存货辅助的科目带 item
@@ -1198,5 +1244,64 @@ mod tests {
         assert_eq!(po_rows[0].paid, m("600"));
         assert_eq!(po_rows[0].unpaid, m("400"));
         assert_eq!(po_rows[0].open_estimate, m("100"));
+    }
+
+    /// 物料挂在哪个存货科目上，盘点/暂估就记哪个科目。
+    ///
+    /// 回归背景：账套只有一个 `biz_accounts.material`（默认 140301 原材料），
+    /// 但产成品在 140501。原来没配档案级 `inv_account` 时一律回退 material，
+    /// 盘亏一件产成品就贷记 140301 —— 140301 凭空多出贷方余额（方向检查报异常），
+    /// 140501 又没减。辅助核算按 item 汇总，所以 `gl-reconcile` 还显示平，
+    /// 问题只在科目余额表上露头。
+    #[test]
+    fn estimate_account_prefers_the_account_that_holds_the_stock() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        // 产成品 I01 挂在 140501 上（借方 5000）
+        let mut v = fincore::Voucher::new(p, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), "记", 1);
+        let mut e = fincore::Entry::new(1, "140501", "产成品入库");
+        e.debit = m("5000");
+        e.qty = Some(m("10"));
+        e.price = Some(m("500"));
+        e.aux.item = Some("I01".into());
+        v.push_entry(e);
+        let mut e2 = fincore::Entry::new(2, "220201", "应付");
+        e2.credit = m("5000");
+        e2.aux.supplier = Some("S01".into());
+        v.push_entry(e2);
+        crate::vouchers::save(&db, &mut v).unwrap();
+
+        // 没配档案、编码也不是科目 → 按「物料实际挂在哪个科目」取，而不是 material
+        assert_eq!(estimate_account(&db, "I01"), "140501");
+        // 完全没出现过的物料仍然回退账套配置
+        assert_eq!(
+            estimate_account(&db, "NEVER-SEEN"),
+            db.options().biz_accounts.material
+        );
+    }
+
+    /// 前缀相同的物料编码不能串（I1 不能命中 I10 的记录）。
+    #[test]
+    fn estimate_account_does_not_confuse_prefix_codes() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let mut v = fincore::Voucher::new(p, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), "记", 2);
+        let mut e = fincore::Entry::new(1, "140501", "I10 入库");
+        e.debit = m("100");
+        e.qty = Some(m("1"));
+        e.aux.item = Some("I10".into());
+        v.push_entry(e);
+        let mut e2 = fincore::Entry::new(2, "220201", "应付");
+        e2.credit = m("100");
+        e2.aux.supplier = Some("S01".into());
+        v.push_entry(e2);
+        crate::vouchers::save(&db, &mut v).unwrap();
+
+        // I1 一次都没出现过 → 不能因为 LIKE 前缀命中 I10 而认成 140501
+        assert_eq!(
+            estimate_account(&db, "I1"),
+            db.options().biz_accounts.material
+        );
+        assert_eq!(estimate_account(&db, "I10"), "140501");
     }
 }

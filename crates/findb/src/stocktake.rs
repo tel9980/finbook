@@ -263,8 +263,24 @@ struct DiffRow {
     /// 批次号（空 = 整仓口径）
     batch_no: String,
     diff: Money,
-    /// 差异 × 标准价（未配置标准价 = 0 → 不进凭证价值）
+    /// 差异 × 单价（见 `count_cost`）
     value: Money,
+}
+
+/// 盘点用的单价：先看计价配置里的标准价，没配就退回该存货的真实单位成本。
+///
+/// 曾经只用 `item_standard_cost`，没配标准价就取 0 —— 于是盘亏 2 件时「数量从
+/// 100 变 98、金额一分没减」，存货还是按 100 件的钱挂在账上，存货与总账从这一刻
+/// 起永远差一笔，而且盘点单上还写着「未配置标准价，仅调整库存流水」，看上去像
+/// 是正常行为。实际单位成本本来就能算出来（移动加权/参考成本），没有理由不用。
+fn count_cost(db: &Db, item: &str, period: Period) -> Money {
+    let std = crate::business::item_standard_cost(db, item).unwrap_or(Money::ZERO);
+    if std.is_positive() {
+        return std;
+    }
+    crate::sales::item_unit_cost(db, item, period)
+        .map(|(c, _)| c)
+        .unwrap_or(Money::ZERO)
 }
 
 /// 应用盘点单：逐差异行生成 其他入库/其他出库 流水；价值（差异×标准价）≠0 时
@@ -283,7 +299,7 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
         .iter()
         .filter(|l| !l.diff().is_zero())
         .map(|l| {
-            let std = crate::business::item_standard_cost(db, &l.item).unwrap_or(Money::ZERO);
+            let std = count_cost(db, &l.item, doc.period);
             DiffRow {
                 item: l.item.clone(),
                 batch_no: l.batch_no.clone(),
@@ -346,6 +362,8 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
     }
 
     let tx = db.write_tx()?;
+    // 本次写出的流水 id，稍后要回填 voucher_id
+    let mut move_ids: Vec<i64> = Vec::new();
     // 库存流水：盘盈=其他入库(qty 正) / 盘亏=其他出库(qty 负，出库行数量为负的全仓约定)
     for r in &rows {
         let kind = if r.diff.is_positive() {
@@ -362,9 +380,9 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
         // 立刻报差异，而凭证是照「差异×标准价」出的，账面上两边明明都对。
         // 金额口径与凭证腿一致：出库为负（全仓「入库正、出库负」的约定），
         // 所以直接用带符号的 diff × std，不做 abs。
-        let std = crate::business::item_standard_cost(db, &r.item).unwrap_or(Money::ZERO);
+        let std = count_cost(db, &r.item, doc.period);
         let amount = (r.diff * std).round2();
-        crate::business::stock_insert_of(
+        let mid = crate::business::stock_insert_of(
             &tx,
             &crate::business::StockMove {
                 id: 0,
@@ -381,6 +399,7 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
                 memo: format!("盘点 {}", doc.no),
             },
         )?;
+        move_ids.push(mid);
         // 盘盈行带批次 → 批次不存在则建档（主仓 = 单据仓库；批次全仓唯一，OR IGNORE 防重）
         if !r.batch_no.is_empty() && r.diff.is_positive() {
             tx.execute(
@@ -413,6 +432,14 @@ pub fn count_apply(db: &Db, id: i64, who: &str) -> DbResult<(i64, Option<i64>, M
     } else {
         None
     };
+    // 回填流水 → 凭证的指针。
+    //
+    // 不填的话，「业务单据尚未生成凭证」这项检查（`stock_move.voucher_id IS NULL`）
+    // 会把刚出过凭证的盘点单一律算成没出凭证，报表上永远挂着「尚有 N 笔未生成凭证」。
+    // 同一账套里 landedcost 早就这么做了，其它业务模块（领料/完工/发货）也一起补上。
+    if let Some(vid) = vid {
+        crate::business::stock_link_voucher(&tx, &move_ids, vid)?;
+    }
     let n = tx.execute(
         "UPDATE inv_count SET status='applied', voucher_id=?2, applied_at=?3
          WHERE id=?1 AND status='draft'",
@@ -654,6 +681,39 @@ mod tests {
     }
 
     #[test]
+    fn count_cost_falls_back_to_real_unit_cost() {
+        // 没配标准价、但账上有真实单位成本时，盘亏必须按真实成本减金额，
+        // 否则「数量减了、钱没减」，存货永远挂在盘亏前的金额上。
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let item = "CC1";
+        crate::business::stock_insert(
+            &db,
+            &crate::business::StockMove {
+                id: 0,
+                period: p,
+                biz_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+                kind: crate::business::StockKind::Purchase,
+                item: item.to_string(),
+                warehouse: "01".to_string(),
+                batch_no: String::new(),
+                qty: Money::parse("100").unwrap(),
+                price: Money::parse("50").unwrap(),
+                amount: Money::parse("5000").unwrap(),
+                voucher_id: None,
+                memo: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(count_cost(&db, item, p), Money::parse("50").unwrap());
+
+        // 配了标准价就以标准价为准（重估场景）
+        crate::business::item_cost_method_set(&db, item, None, Money::parse("56").unwrap())
+            .unwrap();
+        assert_eq!(count_cost(&db, item, p), Money::parse("56").unwrap());
+    }
+
+    #[test]
     fn count_apply_loss_gain_and_guards() {
         let db = mem();
         let p = Period::new(2026, 1).unwrap();
@@ -694,6 +754,17 @@ mod tests {
             .map(|w| w.qty)
             .sum();
         assert_eq!(stock, m("15"), "应用后账面应为15");
+        // 盘点生成的流水必须挂到那张盘点凭证上，否则「业务单据尚未生成凭证」
+        // 永远报漏账。（期初 seed 出来那条流水本来就是 None，不能一起算。）
+        let linked: Option<i64> = db
+            .conn()
+            .query_row(
+                "SELECT voucher_id FROM stock_move WHERE kind='other_out'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, Some(vid), "盘点流水应已回填 voucher_id");
         // 已应用不可删
         assert!(count_delete(&db, id).is_err(), "已应用不可删");
         // 重复应用拒绝

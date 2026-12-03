@@ -311,63 +311,12 @@ fn main() {
 
     // ---------- 库存流水 ----------
     //
-    // 凭证上的「数量」只进明细账，**不进收发存**。收发存台账读的是 stock_move
-    // 表，由采购入库/销售出库等业务单据写入。演示账套若只录凭证不写流水，
-    // 「库存」视图里永远是 0 条 —— 新手会以为软件坏了。
+    // 记账时 `vouchers::post` 会自动把「带数量的存货分录」落成库存流水
+    // （v1.8.146 起），所以这里不再手工补流水 —— 手工补会和自动生成的
+    // 那两条一模一样地再记一遍，收发存直接翻倍。
     //
-    // 这里按凭证的业务含义补两条流水（买入 100 件、结转卖出 100 件），
-    // 使「收发存汇总」与凭证上的库存数量对得上。
-    {
-        use findb::business::{stock_insert, StockKind, StockMove};
-        let wh = findb::warehouse::default_code(&db).unwrap_or_else(|_| "01".to_string());
-        // 第 3 列是「对应第几张凭证（1 起）」——流水必须挂回凭证：
-        //   · `stock_move.voucher_id` 是「这笔出库的成本已经入过账」的权威依据，
-        //     「结转销售成本」靠它跳过已结转的行（否则同一笔成本会记两遍）；
-        //   · 不挂的话「未生成凭证的业务单据」统计也会把这些流水算成漏账。
-        let moves = [
-            (
-                "2026-01-05",
-                StockKind::Purchase,
-                "I01",
-                "100",
-                "500",
-                "50000",
-                "赊购 A 产品 100 件",
-                1usize,
-            ),
-            (
-                "2026-01-25",
-                StockKind::Sale,
-                "I02",
-                "-100",
-                "450",
-                "-45000",
-                "结转 B 产品销售成本 100 件",
-                7usize,
-            ),
-        ];
-        let mut mn = 0;
-        for (date, kind, item, qty, price, amount, memo, vidx) in moves {
-            let mv = StockMove {
-                id: 0,
-                period: p,
-                biz_date: NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("date"),
-                kind,
-                item: item.to_string(),
-                warehouse: wh.clone(),
-                batch_no: String::new(),
-                qty: m(qty),
-                price: m(price),
-                amount: m(amount),
-                voucher_id: ids.get(vidx - 1).copied(),
-                memo: memo.to_string(),
-            };
-            if stock_insert(&db, &mv).is_ok() {
-                mn += 1;
-            }
-        }
-        println!("补齐库存流水 {mn} 条");
-    }
+    // 演示账套的凭证 1（借 140501 数量 100 单价 500）与凭证 7（贷 140501
+    // 数量 100 单价 450，辅助 item=I02）就是上面那两条流水的来源。
 
     // 已记账分录即入余额（见 README §5「余额口径」），不需要先结账，
     // 余额表 / 三大报表现在就能查出数。

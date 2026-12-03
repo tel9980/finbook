@@ -899,7 +899,7 @@ fn stock_sale_in(
     date: NaiveDate,
     memo: &str,
     warehouse: &str,
-) -> DbResult<()> {
+) -> DbResult<i64> {
     // 仓库：空 = 默认仓；非空必须存在且未停用（仓库主数据 v30）
     let wh = crate::warehouse::resolve_conn(tx, warehouse)?;
     let mv = crate::business::StockMove {
@@ -920,8 +920,7 @@ fn stock_sale_in(
             memo.to_string()
         },
     };
-    crate::business::stock_insert_of(tx, &mv)?;
-    Ok(())
+    crate::business::stock_insert_of(tx, &mv)
 }
 
 fn first_so_line(so: &crate::scm::SalesOrder) -> Result<&crate::scm::SoLine, fincore::FinError> {
@@ -1063,7 +1062,14 @@ pub fn so_shipment_all(
         ],
     )?;
     let rid = tx.last_insert_rowid();
-    stock_sale_in(
+    // 出库流水**故意不挂**收入凭证的 voucher_id。
+    //
+    // 这个列被两处当不同含义用：`reports` 拿 `voucher_id IS NULL` 判「业务单据还没
+    // 出凭证」，而 `stock_cost_voucher` 拿 `kind='sale' AND voucher_id IS NULL` 判
+    // 「这笔发出成本还没结转」。挂上收入凭证会让成本结转以为已经结转过了，直接拒绝
+    // （实测报「本期销售出库成本已全部结转」）。所以销售出库行的 voucher_id 只由
+    // 成本结转来填，这是既有口径，不能动。
+    let _ = stock_sale_in(
         &tx,
         &so.no,
         &item,
@@ -1141,7 +1147,8 @@ pub fn so_return_all(
         ],
     )?;
     let rid = tx.last_insert_rowid();
-    stock_sale_in(
+    // 退货入库行同理不挂收入冲回凭证（见发货处注释）。
+    let _ = stock_sale_in(
         &tx,
         &so.no,
         &item,

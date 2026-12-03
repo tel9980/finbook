@@ -764,6 +764,7 @@ fn delete_in_of(conn: &rusqlite::Connection, id: i64) -> DbResult<()> {
             rusqlite::params![e],
         )?;
     }
+    drop_synced_stock_moves(conn, id)?;
     // 条件删除：状态在上面的校验与本次写入之间若被改动（并发反记账/作废），这里拒绝
     let n = conn.execute(
         "DELETE FROM voucher WHERE id=?1 AND status<>'posted'",
@@ -1143,6 +1144,9 @@ pub fn unpost(db: &Db, id: i64) -> DbResult<()> {
     )?;
     fincore::engine::validate_unpost(&v, closed.map(Period::from_ymm)).into_result()?;
     guard_amend_set(&tx, id, v.status, "反记账")?;
+    // 记账时按分录造出来的库存流水要一起撤掉，否则反记账后仓库还挂着这笔出入库，
+    // 重新记账又会再造一遍（数量翻倍）。
+    drop_synced_stock_moves(&tx, id)?;
     // 反记账回到审核前的状态：有审核记录的回「已审核」，否则回「未记账」
     let back = if v.audited_by.is_some() {
         "audited"
@@ -1376,9 +1380,145 @@ pub fn post_many(db: &Db, ids: &[i64], who: &str) -> DbResult<(usize, Vec<String
     Ok((ok, errs))
 }
 
+/// 记账时把凭证里的数量分录同步成库存流水。
+///
+/// 解决的是两类「账上有、仓里没有」的脱节：
+///
+/// 1. **手工凭证**：用户在凭证里借 140501、填数量 4 单价 500，总账侧立刻认了这
+///    4000 元存货（`voucher_entry` 汇总），但库存台账（`stock_move`）一分不动。
+///    `存货核算↔总账对账` 于是报 `diff = 4000`，而两边"看起来都对"。
+/// 2. **红字冲销**：`reverse` 生成的反向分录数量已经是 -100，但没有任何代码把它
+///    落成流水，冲销后仓库还是 100 件，总账却已归零。
+///
+/// 口径（与业务单据一致的「入库正、出库负」）：
+/// - 借方数量 → 入库，`qty = +|qty|`；贷方数量 → 出库，`qty = -|qty|`。
+/// - 只处理 `aux.item` 有值、且科目带 `has_qty` 的分录——这是"这笔分录在动某个
+///   存货"的唯一可靠标志。数量科目不填存货（如只有金额的成本结转）不造流水，
+///   因为不知道动的是哪个货，猜一个比不动更糟。
+/// - **已经挂过凭证的流水不重复生成**：业务单据（发货/领料/完工/盘点）在同一事务
+///   里先写流水、再出凭证、并回填 `voucher_id`，这里再按分录造一遍就会双份。
+/// - **导入凭证除外**：`imports::fill_required` 会给缺数量的数量科目补 `qty = 1`
+///   的假数量，按它造流水会凭空长出库存。凭 `source == Import` 直接跳过。
+fn sync_stock_moves_tx(tx: &rusqlite::Transaction, v: &Voucher) -> DbResult<()> {
+    if v.source == VoucherSource::Import || v.entries.is_empty() {
+        return Ok(());
+    }
+    // 已经由业务模块写过流水并回填的凭证，不再重复生成。
+    let linked: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM stock_move WHERE voucher_id=?1",
+        [v.id],
+        |r| r.get(0),
+    )?;
+    if linked > 0 {
+        return Ok(());
+    }
+    let chart = crate::accounts::chart_of(tx)?;
+    for e in &v.entries {
+        if e.is_blank() {
+            continue;
+        }
+        let Some(item) = e
+            .aux
+            .item
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(acct) = chart.get(&e.account_code) else {
+            continue;
+        };
+        if !acct.has_qty {
+            continue;
+        }
+        let Some(q) = e.qty else { continue };
+        if q.is_zero() {
+            continue;
+        }
+        // 方向：借方 = 入库（正），贷方 = 出库（负）。
+        let inbound = e.debit.is_positive() || !e.credit.is_positive();
+        let abs_qty = q.abs();
+        let qty = if inbound { abs_qty } else { abs_qty.negated() };
+        let money = if e.debit.is_positive() {
+            e.debit
+        } else {
+            e.credit
+        };
+        let amount = if inbound { money } else { money.negated() };
+        // 单价：优先用分录填的；没填就按 金额/|数量| 反算（对账看的是 amount）。
+        let price = match e.price {
+            Some(p) if p.is_positive() => p,
+            _ => amount
+                .abs()
+                .checked_div(abs_qty)
+                .unwrap_or(Money::ZERO)
+                .round_dp(4),
+        };
+        // 同一笔库存可能已经由业务单据记过一次：到货只写流水（不出凭证），
+        // 事后手工再录一张「暂估入库」凭证时，分录里的数量与那条流水的数量、
+        // 金额完全一样。此时再造一条就把库存记了两遍（实测对账从差 90 变成
+        // 差 90 的另一头）。判据用「未挂凭证 + 同存货 + 同数量 + 同金额」，
+        // 命中就认为这笔已经在台账里了，只补 GL 不补流水。
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM stock_move WHERE period=?1 AND item=?2 AND voucher_id IS NULL
+                   AND qty=?3 AND amount=?4 LIMIT 1",
+                rusqlite::params![
+                    v.period.ymm(),
+                    item,
+                    crate::exact_param(qty),
+                    crate::money_param(amount.round2())
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            continue;
+        }
+        crate::business::stock_insert_of(
+            tx,
+            &crate::business::StockMove {
+                id: 0,
+                period: v.period,
+                biz_date: v.date,
+                kind: if inbound {
+                    crate::business::StockKind::OtherIn
+                } else {
+                    crate::business::StockKind::OtherOut
+                },
+                item: item.to_string(),
+                // 必须解析成真实仓库编码。写空串会让收发存多出一个「默认仓」，
+                // 同一物料在两个仓里各显示一份（v1.8.140 在盘点里踩过同样的坑）。
+                warehouse: crate::warehouse::resolve_conn(tx, "")?,
+                batch_no: String::new(),
+                qty,
+                price,
+                amount: amount.round2(),
+                voucher_id: Some(v.id),
+                memo: format!("凭证 {} {}", v.voucher_no(), e.summary),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// 反记账 / 删除凭证时，撤销 [`sync_stock_moves_tx`] 自动生成的流水。
+///
+/// 只删「记账时按分录造出来的」那些（摘要以 `凭证 ` 开头），业务单据自己写的
+/// 流水（发货、领料、完工、盘点、到货）一个都不动 —— 那些属于业务单据，
+/// 单据还在就不该因为凭证消失而丢库存记录。
+fn drop_synced_stock_moves(conn: &rusqlite::Connection, voucher_id: i64) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM stock_move WHERE voucher_id=?1 AND memo LIKE '凭证 %'",
+        rusqlite::params![voucher_id],
+    )?;
+    Ok(())
+}
+
 /// 返回该凭证的凭证号，供调用方写操作日志
 pub(crate) fn post_tx(tx: &rusqlite::Transaction, id: i64, who: &str) -> Result<String, DbError> {
-    let v: Voucher = tx
+    let mut v: Voucher = tx
         .query_row(
             &format!("SELECT {VOUCHER_COLS} FROM voucher WHERE id=?1"),
             rusqlite::params![id],
@@ -1386,6 +1526,8 @@ pub(crate) fn post_tx(tx: &rusqlite::Transaction, id: i64, who: &str) -> Result<
         )
         .optional()?
         .ok_or_else(|| FinError::not_found(format!("凭证 #{id}")))?;
+    // `VOUCHER_COLS` 不含分录，这里要按数量造流水，必须把分录读进来。
+    v.entries = entries_on(tx, id)?;
     if !v.status.can_post() {
         return Err(FinError::state(format!("状态为「{}」，不能记账", v.status.label())).into());
     }
@@ -1430,6 +1572,9 @@ pub(crate) fn post_tx(tx: &rusqlite::Transaction, id: i64, who: &str) -> Result<
             .into());
         }
     }
+    // 把分录里的数量落成库存流水（手工凭证/红字冲销都走这里）。
+    // 必须在改成 posted 之前做，失败时整笔记账一起回滚。
+    sync_stock_moves_tx(tx, &v)?;
     tx.execute(
         "UPDATE voucher SET status='posted', posted_by=?2 WHERE id=?1",
         rusqlite::params![id, who],
@@ -1661,6 +1806,192 @@ pub fn totals(db: &Db, q: &VoucherQuery) -> DbResult<(Money, Money)> {
 mod tests {
     use super::*;
     use crate::tests::mem;
+
+    // ------------------------------------------------------------------
+    // 记账时把数量分录同步成库存流水（手工凭证 / 红字冲销）
+    // ------------------------------------------------------------------
+    //
+    // 回归背景：在凭证里直接借 140501、填数量 4 单价 500，总账侧立刻认了这 4000
+    // 元存货，但 `stock_move` 一分不动 —— `存货核算↔总账对账` 报 4000 差异，
+    // 而两边"看着都对"。红字冲销同理：冲销分录数量已是 -100，仓库却还是 100 件。
+    //
+    // 这两条测试必须同时压住"要生成"和"不能重复生成"，因为业务单据（发货/
+    // 领料/完工/盘点）自己就会写流水，`post_tx` 里再按分录造一遍就是双份。
+
+    fn inv_voucher_with_qty(db: &Db, qty: &str, price: &str) -> i64 {
+        let p = Period::new(2026, 1).unwrap();
+        let mut v = Voucher::new(
+            p,
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(),
+            "记",
+            0,
+        );
+        v.no = next_no(db, p, "记").unwrap();
+        v.memo = "手工录存货".to_string();
+        let mut e1 = Entry::new(1, "140501", "入库产成品");
+        e1.debit = Money::parse("2000.00").unwrap();
+        e1.qty = Some(Money::parse(qty).unwrap());
+        e1.price = Some(Money::parse(price).unwrap());
+        e1.aux.item = Some("I01".to_string());
+        v.push_entry(e1);
+        let mut e2 = Entry::new(2, "220201", "赊购");
+        e2.credit = Money::parse("2000.00").unwrap();
+        e2.aux.supplier = Some("S01".to_string());
+        v.push_entry(e2);
+        save(db, &mut v).unwrap()
+    }
+
+    #[test]
+    fn posting_manual_voucher_writes_stock_move() {
+        let db = mem();
+        let id = inv_voucher_with_qty(&db, "4", "500");
+        // 保存（draft）不该动库存
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stock_move", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "未记账的凭证不应生成库存流水");
+        post(&db, id, "会计").unwrap();
+        let row: (String, String, String, Option<i64>) = db
+            .conn()
+            .query_row(
+                "SELECT item,qty,amount,voucher_id FROM stock_move",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "I01");
+        assert_eq!(
+            Money::parse(&row.1).unwrap(),
+            Money::parse("4").unwrap(),
+            "借方数量应为正（入库）"
+        );
+        assert_eq!(Money::parse(&row.2).unwrap(), Money::parse("2000").unwrap());
+        assert_eq!(row.3, Some(id), "流水必须挂到这张凭证上");
+        // 反记账要把自动生成的流水撤掉，否则重新记账会翻倍
+        unpost(&db, id).unwrap();
+        let n2: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stock_move", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n2, 0, "反记账应撤掉自动生成的流水");
+    }
+
+    #[test]
+    fn posting_is_idempotent_on_stock_moves() {
+        let db = mem();
+        let id = inv_voucher_with_qty(&db, "4", "500");
+        post(&db, id, "会计").unwrap();
+        // 重复记账是幂等的（返回 already_posted），不能再造一份流水
+        let _ = post(&db, id, "会计");
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stock_move", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "重复记账不应重复生成流水");
+    }
+
+    #[test]
+    fn reversing_voucher_reverses_stock() {
+        let db = mem();
+        let id = inv_voucher_with_qty(&db, "4", "500");
+        post(&db, id, "会计").unwrap();
+        let rid = reverse(
+            &db,
+            id,
+            "会计",
+            Period::new(2026, 1).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 20).unwrap(),
+        )
+        .unwrap();
+        post(&db, rid, "会计").unwrap();
+        let mut st = db
+            .conn()
+            .prepare("SELECT qty,amount FROM stock_move ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "冲销后应有一条入库、一条出库");
+        assert_eq!(
+            Money::parse(&rows[0].0).unwrap(),
+            Money::parse("4").unwrap()
+        );
+        assert_eq!(
+            Money::parse(&rows[1].0).unwrap(),
+            Money::parse("-4").unwrap(),
+            "冲销应生成等量出库"
+        );
+        let total: Money = rows.iter().map(|r| Money::parse_or_zero(&r.1)).sum();
+        assert!(total.is_zero(), "出入库金额相抵后应为 0，实际 {total}");
+    }
+
+    #[test]
+    fn business_voucher_with_its_own_stock_move_is_not_doubled() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let id = inv_voucher_with_qty(&db, "4", "500");
+        // 模拟业务单据：先写流水并回填 voucher_id（与 sales/stocktake 同一范式）
+        crate::business::stock_insert(
+            &db,
+            &crate::business::StockMove {
+                id: 0,
+                period: p,
+                biz_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(),
+                kind: crate::business::StockKind::Purchase,
+                item: "I01".to_string(),
+                warehouse: String::new(),
+                batch_no: String::new(),
+                qty: Money::parse("4").unwrap(),
+                price: Money::parse("500").unwrap(),
+                amount: Money::parse("2000").unwrap(),
+                voucher_id: Some(id),
+                memo: "采购入库".to_string(),
+            },
+        )
+        .unwrap();
+        post(&db, id, "会计").unwrap();
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stock_move", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "业务单据已写过流水，记账时不得再造一条");
+    }
+
+    #[test]
+    fn import_voucher_does_not_create_stock() {
+        // 导入凭证走 `imports::fill_required` 会给缺数量的数量科目补 `qty = 1` 的假数量
+        // （纯为了过校验），那个 1 不是真的进了一件货。按它造流水等于凭空长库存。
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let mut v = Voucher::new(
+            p,
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(),
+            "记",
+            0,
+        );
+        v.no = next_no(&db, p, "记").unwrap();
+        v.source = VoucherSource::Import;
+        let mut e1 = Entry::new(1, "140501", "导入存货");
+        e1.debit = Money::parse("1000.00").unwrap();
+        e1.qty = Some(Money::ONE);
+        e1.price = Some(Money::parse("1000").unwrap());
+        e1.aux.item = Some("I01".to_string());
+        v.push_entry(e1);
+        let mut e2 = Entry::new(2, "220201", "导入应付");
+        e2.credit = Money::parse("1000.00").unwrap();
+        e2.aux.supplier = Some("S01".to_string());
+        v.push_entry(e2);
+        let id = save(&db, &mut v).unwrap();
+        post(&db, id, "会计").unwrap();
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM stock_move", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "导入凭证的占位数量不能生成库存流水");
+    }
 
     // ------------------------------------------------------------------
     // 分页 + 数据范围：SQL 下推与 can_see_voucher 必须逐张一致

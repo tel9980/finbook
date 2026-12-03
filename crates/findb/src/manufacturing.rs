@@ -539,7 +539,7 @@ pub fn prod_issue_materials(
     period: Period,
     who: &str,
 ) -> DbResult<Vec<(String, Money, Money)>> {
-    use crate::business::{stock_insert_of, StockKind, StockMove};
+    use crate::business::{stock_insert_of, stock_link_voucher, StockKind, StockMove};
     use crate::scm::bom_list;
 
     let order = match get_prod_order(db, po_id)? {
@@ -574,6 +574,7 @@ pub fn prod_issue_materials(
     // （最常见的是末尾出凭证报错）会留下「库存已扣、成本已归集、账上无凭证」的
     // 半成品，这张订单的成本再也补不齐。
     let tx = db.write_tx()?;
+    let mut move_ids: Vec<i64> = Vec::new();
     for (child_code, qty, amount) in planned {
         let move_record = StockMove {
             id: 0,
@@ -590,7 +591,7 @@ pub fn prod_issue_materials(
             memo: format!("生产领料 PO#{}", order.no),
         };
 
-        stock_insert_of(&tx, &move_record)?;
+        move_ids.push(stock_insert_of(&tx, &move_record)?);
         // 归集材料成本到 prod_cost（供完工结转取用）
         add_cost_of(&tx, po_id, CostType::Material, amount, "生产领料")?;
         credit_entries.push((child_code.clone(), qty, amount));
@@ -598,7 +599,11 @@ pub fn prod_issue_materials(
     }
 
     // 生成领料结转凭证：借 500101 / 贷 各物料科目
-    material_voucher_in(&tx, period, issue_date, &order, &credit_entries, who)?;
+    let vid = material_voucher_in(&tx, period, issue_date, &order, &credit_entries, who)?;
+    // 领料出库流水挂到这张凭证上（`0` 表示材料合计为 0、没出凭证）
+    if vid > 0 {
+        stock_link_voucher(&tx, &move_ids, vid)?;
+    }
     tx.commit()?;
 
     Ok(results)
@@ -704,7 +709,7 @@ pub fn prod_return_materials(
     memo: &str,
     who: &str,
 ) -> DbResult<i64> {
-    use crate::business::{stock_insert_of, StockKind, StockMove};
+    use crate::business::{stock_insert_of, stock_link_voucher, StockKind, StockMove};
 
     let order = get_prod_order(db, po_id)?.ok_or_else(|| FinError::msg("生产订单不存在"))?;
     if order.status != ProdStatus::InProgress && order.status != ProdStatus::Released {
@@ -730,11 +735,11 @@ pub fn prod_return_materials(
         voucher_id: None,
         memo: format!("生产退料 PO#{} {}", order.no, memo),
     };
-    stock_insert_of(&tx, &move_record)?;
+    let mid = stock_insert_of(&tx, &move_record)?;
     // 冲减已归集的直接材料成本（与 prod_issue_materials 的 add_cost_of 口径对称）
     add_cost_of(&tx, po_id, CostType::Material, amount.negated(), "生产退料")?;
     // 冲回领料结转凭证
-    return_voucher_in(
+    let vid = return_voucher_in(
         &tx,
         period,
         return_date,
@@ -744,8 +749,11 @@ pub fn prod_return_materials(
         amount,
         who,
     )?;
+    if vid > 0 {
+        stock_link_voucher(&tx, &[mid], vid)?;
+    }
     tx.commit()?;
-    Ok(move_record.id)
+    Ok(mid)
 }
 
 /// 生产退料的冲回凭证：借 各物料科目 / 贷 生产成本-直接材料(500101)。
@@ -800,7 +808,7 @@ pub fn prod_complete(
     completed_qty: Money,
     who: &str,
 ) -> DbResult<i64> {
-    use crate::business::{stock_insert_of, StockKind, StockMove};
+    use crate::business::{stock_insert_of, stock_link_voucher, StockKind, StockMove};
 
     let order = match get_prod_order(db, po_id)? {
         Some(o) => o,
@@ -865,6 +873,9 @@ pub fn prod_complete(
     // 期间必须与库存流水同一个（用调用方传入的 `period`）：两者分处不同期间时，
     // 会出现「货已入库、账在上一期」的错期，或凭证落在已结账期间里直接失败。
     let voucher_id = completion_voucher_in(&tx, period, complete_date, &order, completed_qty, who)?;
+    if let Some(vid) = voucher_id {
+        stock_link_voucher(&tx, &[move_id], vid)?;
+    }
     // `None` = 没有可结转的成本，本次完工没有出凭证。绝不能像旧实现那样返回假的
     // 凭证 id 0（调用方会把它当真实 id 存下来）。这里明确告知并留痕：
     // 零成本订单既没领料也没归集人工/制造费用，完工入库金额本身就是 0，

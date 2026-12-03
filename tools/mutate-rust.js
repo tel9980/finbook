@@ -3645,6 +3645,62 @@ const MUT = [
     to: "    let account = \"1001\".to_string();\n    if false {",
     cmd: ["test", "-p", "finweb", "--test", "api", "funds::cash_count_rejects_blank_account"],
   },
+  {
+    name: "443 手工凭证的数量分录不落库存流水（总账认了存货、库存台账不认）",
+    file: "crates/findb/src/vouchers.rs",
+    from: "    sync_stock_moves_tx(tx, &v)?;",
+    to: "    let _ = &v.entries;",
+    cmd: ["test", "-p", "findb", "--lib", "vouchers::tests::posting_manual_voucher_writes_stock_move"],
+  },
+  {
+    name: "444 反记账不撤自动生成的流水（重新记账就翻倍）",
+    file: "crates/findb/src/vouchers.rs",
+    from: "    drop_synced_stock_moves(&tx, id)?;",
+    to: "    let _ = id;",
+    cmd: ["test", "-p", "findb", "--lib", "vouchers::tests::posting_manual_voucher_writes_stock_move"],
+  },
+  {
+    name: "445 库存流水方向不看借贷（冲销的贷记存货被当成入库，仓库数量不变）",
+    file: "crates/findb/src/vouchers.rs",
+    from: "        let inbound = e.debit.is_positive() || !e.credit.is_positive();",
+    to: "        let inbound = true;",
+    cmd: ["test", "-p", "findb", "--lib", "vouchers::tests::reversing_voucher_reverses_stock"],
+  },
+  {
+    name: "446 业务单据已写过的流水又被记账再造一条（库存记两遍）",
+    file: "crates/findb/src/vouchers.rs",
+    from: "    if linked > 0 {\n        return Ok(());\n    }",
+    to: "    if false {\n        return Ok(());\n    }",
+    cmd: ["test", "-p", "findb", "--lib", "vouchers::tests::business_voucher_with_its_own_stock_move_is_not_doubled"],
+  },
+  {
+    name: "447 盘点流水不回填凭证（报表永远报「尚有 N 笔未生成凭证」）",
+    file: "crates/findb/src/stocktake.rs",
+    from: "    if let Some(vid) = vid {\n        crate::business::stock_link_voucher(&tx, &move_ids, vid)?;\n    }",
+    to: "    let _ = (&vid, &move_ids);",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_apply_loss_gain_and_guards"],
+  },
+  {
+    name: "448 导入凭证的假数量（qty=1）被当成真库存写入流水",
+    file: "crates/findb/src/vouchers.rs",
+    from: "    if v.source == VoucherSource::Import || v.entries.is_empty() {\n        return Ok(());\n    }",
+    to: "    if v.entries.is_empty() {\n        return Ok(());\n    }",
+    cmd: ["test", "-p", "findb", "--lib", "vouchers::tests::import_voucher_does_not_create_stock"],
+  },
+  {
+    name: "449 盘点没配标准价就按 0 计价（数量减了钱没减）",
+    file: "crates/findb/src/stocktake.rs",
+    from: "    if std.is_positive() {\n        return std;\n    }",
+    to: "    if true {\n        return std;\n    }",
+    cmd: ["test", "-p", "findb", "--lib", "stocktake::tests::count_cost_falls_back_to_real_unit_cost"],
+  },
+  {
+    name: "450 盘点/暂估货物腿一律记原材料科目（产成品盘亏记到 140301）",
+    file: "crates/findb/src/scm2.rs",
+    from: "    if let Some(acc) = account_holding_item(db, item) {\n        return acc;\n    }",
+    to: "    if false {\n        return String::new();\n    }",
+    cmd: ["test", "-p", "findb", "--lib", "scm2::tests::estimate_account_prefers_the_account_that_holds_the_stock"],
+  },
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */

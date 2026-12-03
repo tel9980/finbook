@@ -175,6 +175,31 @@ pub fn stock_update_amount(db: &Db, id: i64, price: Money, amount: Money) -> DbR
     Ok(())
 }
 
+/// 把一批库存流水挂到某张凭证上（回填 `stock_move.voucher_id`）。
+///
+/// 为什么要专门有个函数：`业务单据尚未生成凭证` 这项检查（`reports.rs` 里
+/// `SELECT COUNT(*) FROM stock_move WHERE period=?1 AND voucher_id IS NULL`）
+/// 拿 `voucher_id IS NULL` 当「还没出凭证」的判据。早先只有 `landedcost` 一处
+/// 老老实实回填，其余（盘点/领料/退料/完工/销售出库）都是先插流水、后出凭证、
+/// 中间谁也不回填，于是报表永远挂着「存货尚有 N 笔未生成凭证」——而凭证明明
+/// 就在旁边。反过来，红字冲销与手工凭证从来没有流水可挂，是另一类问题（见
+/// `vouchers::post_tx` 的 `sync_stock_moves_tx`）。
+///
+/// 传空切片就等于什么都不做，调用方不必先判空。
+pub(crate) fn stock_link_voucher(
+    tx: &rusqlite::Connection,
+    ids: &[i64],
+    voucher_id: i64,
+) -> DbResult<()> {
+    for id in ids {
+        tx.execute(
+            "UPDATE stock_move SET voucher_id=?2 WHERE id=?1",
+            rusqlite::params![id, voucher_id],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn stock_delete(db: &Db, id: i64) -> DbResult<()> {
     db.conn()
         .execute("DELETE FROM stock_move WHERE id=?1", rusqlite::params![id])?;
