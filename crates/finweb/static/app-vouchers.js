@@ -532,7 +532,7 @@ async function openVoucherEditor(id, seedEntries) {
     ["employee", 8, "职员"], ["project", 16, "项目"], ["item", 32, "存货"], ["bank", 128, "银行账户"]];
   const blank = { line: 1, account_code: "", summary: "", debit: "0", credit: "0", aux: {}, cf: "", qty: "", price: "" };
   let v = {
-    id: 0, period: state.current, date: today(), word: "记", no: 0, attachments: 0, memo: "",
+    id: 0, period: state.current, date: todayIn(state.current), word: "记", no: 0, attachments: 0, memo: "",
     entries: (seedEntries && seedEntries.length ? seedEntries.map((e, i) => ({
       line: i + 1, account_code: e.account_code || "", summary: e.summary || "",
       debit: e.dir === "credit" ? "0" : (e.amount || "0"),

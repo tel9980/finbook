@@ -231,7 +231,7 @@ async function viewPoDoc(main) {
   $("#po-new").onclick = () => openOrderEditor("po", main, null);
   $("#pd-save").addEventListener("click", async () => {
     try {
-      await postJson("/procure/req", { id: 0, period: ymm(state.current || ""), date: today(), item_code: $("#pd-item").value.trim(), item_name: $("#pd-item").value.trim(), qty: $("#pd-qty").value.trim() || "0", status: "draft", requester: "", memo: $("#pd-memo").value.trim() });
+      await postJson("/procure/req", { id: 0, period: ymm(state.current || ""), date: todayIn(state.current), item_code: $("#pd-item").value.trim(), item_name: $("#pd-item").value.trim(), qty: $("#pd-qty").value.trim() || "0", status: "draft", requester: "", memo: $("#pd-memo").value.trim() });
       toast("已保存请购单", "ok"); $("#pd-qty").value = ""; $("#pd-memo").value = ""; load();
     } catch (e) { toast(e.message, "err"); }
   });
@@ -264,9 +264,9 @@ async function viewPoDoc(main) {
     } catch (e) { sel.innerHTML = `<option value="">（读取订单失败）</option>`; }
   };
   $("#pd-poid").addEventListener("change", refreshLines);
-  $("#pd-receipt").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const rr = await postJson("/procure/receipt", { po_id: poid(), period: ymm(state.current || ""), date: today(), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast(rr && rr.qc_pending ? "已到货（待检入库，待质检转正后可用）" : "已到货", "ok"); if (rr && rr.estimate_hint) toast(rr.estimate_hint, "warn"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
-  $("#pd-return").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { await postJson("/procure/return", { po_id: poid(), period: ymm(state.current || ""), date: today(), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast("已退货", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
-  $("#pd-pay").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const r = await postJson("/procure/payment", { po_id: poid(), period: ymm(state.current || ""), date: today(), amount: amt(), memo: memo() }); toast(r && r.doc_id ? `已付款，付款单 #${r.doc_id}（待审核，审核后出凭证并自动核销）` : "已付款", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); } catch (e) { toast(e.message, "err"); } });
+  $("#pd-receipt").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const rr = await postJson("/procure/receipt", { po_id: poid(), period: ymm(state.current || ""), date: todayIn(state.current), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast(rr && rr.qc_pending ? "已到货（待检入库，待质检转正后可用）" : "已到货", "ok"); if (rr && rr.estimate_hint) toast(rr.estimate_hint, "warn"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
+  $("#pd-return").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { await postJson("/procure/return", { po_id: poid(), period: ymm(state.current || ""), date: todayIn(state.current), qty: amt(), warehouse: $("#pd-wh").value.trim(), item_code: lineCode(), memo: memo() }); toast("已退货", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); refreshLines(); } catch (e) { toast(e.message, "err"); } });
+  $("#pd-pay").addEventListener("click", async () => { if (!poid()) { toast("请填写采购订单ID", "err"); return; } try { const r = await postJson("/procure/payment", { po_id: poid(), period: ymm(state.current || ""), date: todayIn(state.current), amount: amt(), memo: memo() }); toast(r && r.doc_id ? `已付款，付款单 #${r.doc_id}（待审核，审核后出凭证并自动核销）` : "已付款", "ok"); $("#pd-amt").value=""; $("#pd-memo2").value=""; load(); } catch (e) { toast(e.message, "err"); } });
   load();
 }
 
@@ -508,7 +508,7 @@ async function viewSoDoc(main) {
   // （quo_save 里 line_split / apply_round 重算），前端只做即时预览（标「约」），
   // 存完再用服务端返回的合计覆盖显示——钱只认一个实现，界面绝不自己拍板。
   const QUO_EMPTY = () => ({
-    id: 0, no: "", period: ymm(state.current || ""), date: today(),
+    id: 0, no: "", period: ymm(state.current || ""), date: todayIn(state.current),
     customer_code: "", customer_name: "", memo: "", valid_until: "",
     round_mode: "", round_to: "0.01", status: "draft", lines: [],
   });
@@ -662,7 +662,7 @@ async function viewSoDoc(main) {
     $("#quo-save").onclick = async () => {
       quo.customer_code = $("#quo-cust").value.trim();
       quo.customer_name = $("#quo-custname").value.trim() || quo.customer_code;
-      quo.date = $("#quo-date").value || today();
+      quo.date = $("#quo-date").value || todayIn(state.current);
       quo.valid_until = $("#quo-valid").value || "";
       quo.round_mode = $("#quo-round").value;
       quo.round_to = $("#quo-roundto").value.trim() || "0.01";
@@ -719,9 +719,9 @@ async function viewSoDoc(main) {
   const soid = () => parseInt($("#sd-soid").value.trim(), 10) || 0;
   const amt = () => $("#sd-amt").value.trim();
   const memo = () => $("#sd-memo").value.trim();
-  $("#sd-ship").addEventListener("click", async () => { if (!soid()) { toast("请填写销售订单ID", "err"); return; } try { const r = await postJson("/sales/shipment", { so_id: soid(), period: ymm(state.current || ""), date: today(), qty: amt(), warehouse: $("#sd-wh").value.trim(), memo: memo() }); toast(r && r.voucher_id ? `已发货，确认收入凭证 #${r.voucher_id}` : "已发货", "ok"); $("#sd-amt").value=""; $("#sd-memo").value=""; load(); snLoad(); } catch (e) { toast(e.message, "err"); } });
-  $("#sd-return").addEventListener("click", async () => { if (!soid()) { toast("请填写销售订单ID", "err"); return; } try { const r = await postJson("/sales/return", { so_id: soid(), period: ymm(state.current || ""), date: today(), qty: amt(), memo: memo() }); toast(r && r.voucher_id ? `已退货，冲回凭证 #${r.voucher_id}` : "已退货", "ok"); $("#sd-amt").value=""; $("#sd-memo").value=""; load(); } catch (e) { toast(e.message, "err"); } });
-  $("#sd-pay").addEventListener("click", async () => { if (!soid()) { toast("请填写销售订单ID", "err"); return; } try { const r = await postJson("/sales/payment", { so_id: soid(), period: ymm(state.current || ""), date: today(), amount: amt(), memo: memo() }); toast(r && r.doc_id ? `已收款，收款单 #${r.doc_id}（待审核，审核后出凭证并自动核销）` : "已收款", "ok"); $("#sd-amt").value=""; $("#sd-memo").value=""; load(); } catch (e) { toast(e.message, "err"); } });
+  $("#sd-ship").addEventListener("click", async () => { if (!soid()) { toast("请填写销售订单ID", "err"); return; } try { const r = await postJson("/sales/shipment", { so_id: soid(), period: ymm(state.current || ""), date: todayIn(state.current), qty: amt(), warehouse: $("#sd-wh").value.trim(), memo: memo() }); toast(r && r.voucher_id ? `已发货，确认收入凭证 #${r.voucher_id}` : "已发货", "ok"); $("#sd-amt").value=""; $("#sd-memo").value=""; load(); snLoad(); } catch (e) { toast(e.message, "err"); } });
+  $("#sd-return").addEventListener("click", async () => { if (!soid()) { toast("请填写销售订单ID", "err"); return; } try { const r = await postJson("/sales/return", { so_id: soid(), period: ymm(state.current || ""), date: todayIn(state.current), qty: amt(), memo: memo() }); toast(r && r.voucher_id ? `已退货，冲回凭证 #${r.voucher_id}` : "已退货", "ok"); $("#sd-amt").value=""; $("#sd-memo").value=""; load(); } catch (e) { toast(e.message, "err"); } });
+  $("#sd-pay").addEventListener("click", async () => { if (!soid()) { toast("请填写销售订单ID", "err"); return; } try { const r = await postJson("/sales/payment", { so_id: soid(), period: ymm(state.current || ""), date: todayIn(state.current), amount: amt(), memo: memo() }); toast(r && r.doc_id ? `已收款，收款单 #${r.doc_id}（待审核，审核后出凭证并自动核销）` : "已收款", "ok"); $("#sd-amt").value=""; $("#sd-memo").value=""; load(); } catch (e) { toast(e.message, "err"); } });
   $("#sd-credit").addEventListener("click", async () => {
     const c = $("#sd-credit-cust").value.trim();
     if (!c) { toast("请填写客户", "err"); return; }
@@ -1385,7 +1385,7 @@ async function openOrderEditor(kind, main, id) {
     } catch (e) { toast(e.message, "err"); return; }
     if (!o) { toast("未找到该订单，请刷新列表", "err"); return; }
   }
-  const ord = o || { id: 0, status: "Draft", date: today(), memo: "", lines: [] };
+  const ord = o || { id: 0, status: "Draft", date: todayIn(state.current), memo: "", lines: [] };
   ord[cfg.pkey] = ord[cfg.pkey] || "";
   ord[cfg.nkey] = ord[cfg.nkey] || "";
   let lines = (ord.lines || []).map((l) => ({

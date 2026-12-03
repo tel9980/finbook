@@ -1588,6 +1588,10 @@ async function viewPriceRules(main) {
   $("#pr-q-run", main).onclick = async () => {
     const item = $("#pr-q-item", main).value.trim();
     const qty = $("#pr-q-qty", main).value.trim();
+    // 数量这一格要本地判一次：留空或填 0 时后端只回「没有匹配的加工费规则」，
+    // 读起来像价目表没配，实际是数量填错了。物料**故意不拦** —— 物料留空是
+    // 合法用法（查「任意物料」的通用规则），拦了会让通用价查不出来。
+    if (!qty || !(Number(qty) > 0)) { $("#pr-q-qty", main).focus(); toast("数量要填大于 0 的数", "err"); return; }
     const unit = $("#pr-q-unit", main).value.trim();
     const rush = $("#pr-q-rush", main).checked ? "1" : "0";
     const cust = $("#pr-cust", main).value.trim();
@@ -1884,6 +1888,10 @@ async function viewRework(main) {
     rows = d.orders || [];
     if (!rows.length) {
       el.textContent = "这一期没有返工单。";
+      // 下面这块**必须**照跑。以前这里直接 `return`，于是「返工成本分析」那一格
+      // 永远是「加载中…」—— 而「这一期没有返工单」恰恰是最该看到「本期 0 张、0 元」
+      // 的时候；停在一个转不完的圈上，人会以为是接口挂了而不是真没有。
+      await loadAnalysis();
       return;
     }
     const total = rows.reduce((a, r) => a + num(r.total), 0);

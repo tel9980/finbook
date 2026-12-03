@@ -270,12 +270,15 @@ async function viewSoReconcile(main) {
 // ===========================================================================
 async function viewInvAging(main) {
     main.innerHTML = `<h2>库存账龄分析</h2>
-    <div class="toolbar"><button class="btn ghost sm" id="ia-result-print">打印预览</button></div>
+    <div class="toolbar"><span class="muted" id="ia-period-note"></span><span class="grow"></span><button class="btn ghost sm" id="ia-result-print">打印预览</button></div>
     <div id="ia-result" class="muted">加载中…</div>`;
   $("#ia-result-print").addEventListener("click", () => { const el = $("#ia-result").querySelector("table"); printPreview("库存账龄分析", el); });
   try {
+    // 账龄按「期间末」算，不是按今天：做一月的账、到十二月才看表，
+    // 一月五日进的货不该显示三百多天账龄。表头把参照日写明白。
     const r = await api("/inventory/aging");
     const rows = r.rows || [];
+    if (r.period) $("#ia-period-note").textContent = `期间 ${ymm(r.period)}　账龄截至该期最后一天`;
     $("#ia-result").innerHTML = `<table><thead><tr><th>存货</th><th>最近入库</th><th>账龄(天)</th><th>结存数量</th><th>结存金额</th></tr></thead>
       <tbody>${rows.map((x) => `<tr><td>${esc(x.item)}</td><td>${esc(x.last_in || "—")}</td><td class="r">${x.days}</td><td class="r">${fmt(x.qty)}</td><td class="r">${fmt(x.amount)}</td></tr>`).join("")}</tbody></table>`;
   } catch (e) { $("#ia-result").innerHTML = `<div class="muted" style="color:var(--err)">${esc(e.message)}</div>`; }
@@ -286,14 +289,17 @@ async function viewInvAging(main) {
 // ===========================================================================
 async function viewInvAbc(main) {
   main.innerHTML = `<h2>库存 ABC 分析</h2>
-    <div class="toolbar"><button class="btn ghost sm" id="ib-result-print">打印预览</button></div>
+    <div class="toolbar"><span class="muted" id="ib-period-note"></span><span class="grow"></span><button class="btn ghost sm" id="ib-result-print">打印预览</button></div>
     <div id="ib-result" class="muted">加载中…</div>`;
   $("#ib-result-print").addEventListener("click", () => { const el = $("#ib-result").querySelector("table"); printPreview("库存ABC分析", el); });
   try {
     const r = await api("/inventory/abc");
     const rows = r.rows || [];
+    if (r.period) $("#ib-period-note").textContent = `期间 ${ymm(r.period)}`;
+    const neg = rows.filter((x) => !(Number(x.amount) > 0));
     $("#ib-result").innerHTML = `<table><thead><tr><th>存货</th><th>结存金额</th><th>累计占比</th><th>分类</th></tr></thead>
-      <tbody>${rows.map((x) => `<tr><td>${esc(x.item)}</td><td class="r">${fmt(x.amount)}</td><td class="r">${x.cum_pct}%</td><td>${esc(x.class)}</td></tr>`).join("")}</tbody></table>`;
+      <tbody>${rows.map((x) => `<tr><td>${esc(x.item)}</td><td class="r">${fmt(x.amount)}</td><td class="r">${Number(x.amount) > 0 ? `${x.cum_pct}%` : "—"}</td><td>${esc(x.class)}</td></tr>`).join("")}</tbody></table>`
+      + (neg.length ? `<div class="muted" style="margin-top:8px;color:var(--warn)">有 ${neg.length} 个存货结存金额 ≤ 0（${esc(neg.map((x) => x.item).join("、"))}）：负结存通常是负库存或成本结转有问题，这些不参与占比计算，建议先去「存货成本差异 / 总账对账」查一下。</div>` : "");
   } catch (e) { $("#ib-result").innerHTML = `<div class="muted" style="color:var(--err)">${esc(e.message)}</div>`; }
 }
 
@@ -599,7 +605,7 @@ function openCountEditor(warehouse, reload) {
   let lines = [{ item: "", batch_no: "", count_qty: "", memo: "" }];
   const mask = modal(`<h3>新建盘点单</h3>
     <div class="toolbar">
-      <label>日期 <input type="date" id="cn-date" value="${today()}" /></label>
+      <label>日期 <input type="date" id="cn-date" value="${todayIn(state.current)}" /></label>
       <label>仓库 <input id="cn-wh" value="${esc(warehouse)}" style="width:110px" placeholder="空 = 默认仓" /></label>
       <label>备注 <input id="cn-memo" style="width:150px" /></label>
     </div>
@@ -716,7 +722,7 @@ async function viewBatch(main) {
       <label>存货 * <input id="bt-item" style="width:110px" /></label>
       <label>方向 <select id="bt-dir"><option value="in">入库</option><option value="out">出库</option></select></label>
       <label>批号 <input id="bt-no" style="width:150px" placeholder="留空自动 BT+日期+序号" /></label>
-      <label>生产日期 <input type="date" id="bt-prod" value="${today()}" /></label>
+      <label>生产日期 <input type="date" id="bt-prod" value="${todayIn(state.current)}" /></label>
       <label>仓库 <input id="bt-wh" style="width:90px" placeholder="空=默认仓" /></label>
       <label>库位 <select id="bt-loc" style="width:120px"><option value="">（无）</option></select></label>
       <label>数量 <input id="bt-qty" style="width:80px" /></label>
@@ -824,7 +830,7 @@ function openTransferEditor(item, batchNo, warehouse, reload) {
       <div><label>源仓 *</label><input id="tf-from" value="${esc(warehouse || "")}" style="width:110px" /></div>
       <div><label>目标仓 *</label><input id="tf-to" style="width:110px" /></div>
       <div><label>数量 *</label><input id="tf-qty" style="width:100px" /></div>
-      <div><label>日期</label><input type="date" id="tf-date" value="${today()}" /></div>
+      <div><label>日期</label><input type="date" id="tf-date" value="${todayIn(state.current)}" /></div>
     </div>
     <div class="field"><label>备注</label><input id="tf-memo" style="width:100%" /></div>
     <p class="muted" style="font-size:12px;margin:6px 0 0">调出/调入同事务生成两条调拨流水（标准价，金额由计价引擎结算）；分仓数量按流水分账，批次主仓标签改写为目标仓。</p>
@@ -998,7 +1004,7 @@ function openQcEditor(poId, reload) {
     <div class="field"><label>检验数量 *</label><input id="qc-insp" placeholder="本批送检数量" /></div>
     <div class="field"><label>不合格数量（0 = 全部合格）</label><input id="qc-fail" value="0" /></div>
     <div class="field"><label>检验人</label><input id="qc-who" placeholder="留空 = 当前账号" /></div>
-    <div class="field"><label>日期</label><input type="date" id="qc-date" value="${today()}" /></div>
+    <div class="field"><label>日期</label><input type="date" id="qc-date" value="${todayIn(state.current)}" /></div>
     <div class="field"><label>备注</label><input id="qc-memo" /></div>
     <p class="muted" style="font-size:12px;margin:6px 0 0">待检物料（档案勾了「来料检验」）：按待检量逐笔检验，合格转正可用、不合格转隔离（仍可退货）；事后质检（未勾检验）：不合格自动按订单单价退货（单价为 0 请先补价）。</p>
     <div class="foot"><button class="btn primary" id="qc-save">保存质检单</button><button class="btn ghost" id="qc-cancel">取消</button></div>`);
@@ -1023,7 +1029,7 @@ function openNoticeEditor(soId, unshipped, reload) {
   const qtyDefault = unshipped > 0 ? String(unshipped) : "";
   const mask = modal(`<h3>发货通知 · 订单 #${esc(String(soId))}</h3>
     <div class="field"><label>通知数量 *</label><input id="sn-qty" value="${esc(qtyDefault)}" placeholder="未发量 ${unshipped}" /></div>
-    <div class="field"><label>通知日期</label><input type="date" id="sn-date" value="${today()}" /></div>
+    <div class="field"><label>通知日期</label><input type="date" id="sn-date" value="${todayIn(state.current)}" /></div>
     <div class="field"><label>备注</label><input id="sn-memo" placeholder="如：备货送仓 A 区" /></div>
     <p class="muted" style="font-size:12px;margin:6px 0 0">通知数量 ≤ 未发量；仓库在「待发通知」面板点「去出库」预填执行坞，发货成功后通知自动完成。</p>
     <div class="foot"><button class="btn primary" id="sn-save">发出通知</button><button class="btn ghost" id="sn-cancel">取消</button></div>`);

@@ -156,10 +156,24 @@ pub struct InvAging {
     pub amount: Money,
 }
 
-/// 库存账龄：按最近入库日期算账龄，按账龄降序
+/// 账龄的参照日期：**账套期间的最后一天**，不是今天。
+///
+/// 回归背景：原来这里直接取 `chrono::Local::now()`。演示账套工作期间是
+/// 2026-01，今天却是 2026-12-03，于是一批 1 月进的货全被显示成「账龄 332 天」——
+/// 同一个屏幕上报表明明写着「2026年01期」，账龄却按年底算，看的人会以为
+/// 自己三个月没进过货。账龄是「结账时点的账龄」，参照日期必须跟着期间走。
+pub fn aging_ref_date(upto: Period) -> chrono::NaiveDate {
+    upto.last_day()
+}
+
+/// 库存账龄：按最近入库日期算账龄，按账龄降序。参照日 = `aging_ref_date(upto)`
 pub fn inv_aging(db: &Db, upto: Period) -> DbResult<Vec<InvAging>> {
+    inv_aging_as_of(db, upto, aging_ref_date(upto))
+}
+
+/// 库存账龄（显式参照日，测试可直接钉死时间）
+pub fn inv_aging_as_of(db: &Db, upto: Period, today: chrono::NaiveDate) -> DbResult<Vec<InvAging>> {
     let items = crate::business::stock_items(db)?;
-    let today = chrono::Local::now().date_naive();
     let mut out = Vec::new();
     for item in items {
         let st = crate::business::stock_state(
@@ -213,11 +227,23 @@ pub struct AbcRow {
 }
 
 /// ABC 分析：按结存金额降序，累计占比 <=80% A、<=95% B、其余 C
+///
+/// **分母只用正数结存**。回归背景：演示账套里 I01 结存 +50,000、I02 结存
+/// −45,000（卖出去的比买进来的多），原来分母是代数和 5,000，于是 I01 的
+/// 累计占比算出 **1000%**、排序还把负数金额排到后面，A/B/C 三档全乱。
+/// ABC 分析回答的是「哪些存货占了资金的大头」，负结存是**账本身有问题**
+/// （负库存/负金额），不该参与分母，也不该被当成「占资金少的 C 类」——
+/// 它单独列出来、占比留空，让人一眼看到需要去查。
 pub fn abc_analysis(db: &Db, upto: Period) -> DbResult<Vec<AbcRow>> {
     let mut aging = inv_aging(db, upto)?;
     // 按结存金额降序（inv_aging 返回的是按账龄排序，这里重排）
     aging.sort_by_key(|a| std::cmp::Reverse(a.amount));
-    let total: Money = aging.iter().map(|a| a.amount).sum();
+    // 负结存不进分母，也不参与累计（顺序累加时跳过，否则会把后面的正数抵掉）
+    let total: Money = aging
+        .iter()
+        .filter(|a| a.amount.is_positive())
+        .map(|a| a.amount)
+        .sum();
     let mut rows: Vec<AbcRow> = aging
         .iter()
         .map(|a| AbcRow {
@@ -229,6 +255,10 @@ pub fn abc_analysis(db: &Db, upto: Period) -> DbResult<Vec<AbcRow>> {
         .collect();
     let mut cum = Money::ZERO;
     for r in rows.iter_mut() {
+        if !r.amount.is_positive() {
+            // 负结存 / 零结存：不占资金，占比无意义，标 C 但占比留 0 并让人去查
+            continue;
+        }
         cum += r.amount;
         let pct = if total.is_zero() {
             Money::ZERO
@@ -247,6 +277,15 @@ pub fn abc_analysis(db: &Db, upto: Period) -> DbResult<Vec<AbcRow>> {
             "C"
         }
         .into();
+    }
+    // 兜底：一个 A 都没有时，把金额最大的那个正结存提为 A。
+    // 典型场景是存货只剩一种（它占 100%），按累计占比会落进 C —— 报出
+    // 「你唯一的存货属于最不重要的 C 类」，这显然不是 ABC 想说的话。
+    // 注意只提「正结存」那一行，负结存永远不参与分档。
+    if !rows.iter().any(|r| r.class == "A") {
+        if let Some(top) = rows.iter_mut().find(|r| r.amount.is_positive()) {
+            top.class = "A".into();
+        }
     }
     Ok(rows)
 }
@@ -982,6 +1021,144 @@ mod tests {
             "查 1 月不能把 3 月的进货当上次进货，实际 {:?}",
             row.last_in
         );
+        // 账龄参照日必须跟着期间走，不是「今天」。
+        // 以前取 Local::now()：演示账套做 2026-01 的账，1 月 5 日进的货
+        // 被显示成「账龄 332 天」，看的人以为自己一年没进货。
+        assert_eq!(
+            row.days, 26,
+            "2026-01 期最后一天是 01-31，距 01-05 应是 26 天",
+        );
+    }
+
+    /// 账龄参照日 = 期间最后一天（显式钉死日期，不依赖跑测试那天）。
+    #[test]
+    fn aging_uses_period_end_not_today() {
+        let db = mem();
+        let p1 = Period::new(2026, 1).unwrap();
+        use crate::business::{stock_insert, StockKind, StockMove};
+        stock_insert(
+            &db,
+            &StockMove {
+                id: 0,
+                period: p1,
+                biz_date: NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+                kind: StockKind::Purchase,
+                item: "AG02".into(),
+                warehouse: String::new(),
+                batch_no: String::new(),
+                qty: m("10"),
+                price: m("10"),
+                amount: m("100"),
+                voucher_id: None,
+                memo: String::new(),
+            },
+        )
+        .unwrap();
+        let rows = inv_aging_as_of(&db, p1, NaiveDate::from_ymd_opt(2026, 1, 31).unwrap()).unwrap();
+        assert_eq!(rows[0].days, 26, "01-05 到 01-31 是 26 天");
+        // 减一天参照日就减一天账龄，证明真的按传入日期算
+        let rows = inv_aging_as_of(&db, p1, NaiveDate::from_ymd_opt(2026, 1, 20).unwrap()).unwrap();
+        assert_eq!(rows[0].days, 15);
+        assert_eq!(
+            aging_ref_date(p1),
+            NaiveDate::from_ymd_opt(2026, 1, 31).unwrap()
+        );
+    }
+
+    /// 负结存不能进 ABC 的分母：演示账套 I01 +50000 / I02 −45000 原来算出 1000%。
+    #[test]
+    fn abc_ignores_negative_balances_in_the_denominator() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        use crate::business::{stock_insert, StockKind, StockMove};
+        let mv = |item: &str, qty: &str, amount: &str| StockMove {
+            id: 0,
+            period: p,
+            biz_date: d,
+            kind: StockKind::Purchase,
+            item: item.into(),
+            warehouse: String::new(),
+            batch_no: String::new(),
+            qty: m(qty),
+            price: m("10"),
+            amount: m(amount),
+            voucher_id: None,
+            memo: String::new(),
+        };
+        // 正结存 300 + 100，负结存 −200（模拟卖超/负库存）
+        stock_insert(&db, &mv("N1", "30", "300")).unwrap();
+        stock_insert(&db, &mv("N2", "10", "100")).unwrap();
+        stock_insert(&db, &mv("N3", "3", "30")).unwrap();
+        let neg = StockMove {
+            id: 0,
+            period: p,
+            biz_date: d,
+            kind: StockKind::Sale,
+            item: "N4".into(),
+            warehouse: String::new(),
+            batch_no: String::new(),
+            qty: m("-20"),
+            price: m("10"),
+            amount: m("-200"),
+            voucher_id: None,
+            memo: String::new(),
+        };
+        stock_insert(&db, &neg).unwrap();
+        stock_insert(&db, &mv("N5", "4", "40")).unwrap(); // 参与入库前先有正数才卖得出
+        let rows = abc_analysis(&db, p).unwrap();
+        // 分母 = 300+100+30+40 = 470（不含 −200），N1 占比 63.83% → A
+        let n1 = rows.iter().find(|r| r.item == "N1").unwrap();
+        assert_eq!(n1.class, "A");
+        assert!(
+            n1.cum_pct <= Money::from_i64(80),
+            "N1 累计占比 {} 不该超过 80%（分母混进了负结存就会爆到 1000%）",
+            n1.cum_pct
+        );
+        // 负结存行占比留 0、不去抵后面的正数
+        let n4 = rows.iter().find(|r| r.item == "N4").unwrap();
+        assert_eq!(n4.cum_pct, Money::ZERO, "负结存不参与累计占比");
+        let last = rows
+            .iter()
+            .filter(|r| r.amount.is_positive())
+            .map(|r| r.cum_pct)
+            .fold(Money::ZERO, |a, b| a.max(b));
+        assert_eq!(
+            last,
+            Money::from_i64(100),
+            "全部正结存累计到头必须正好 100%"
+        );
+    }
+
+    /// 存货只有一种时，它占 100%，按累计占比会落进 C 类 —— 报出「你唯一的
+    /// 存货属于最不重要的 C 类」。要提为 A。
+    #[test]
+    fn abc_promotes_the_only_positive_balance_to_a() {
+        let db = mem();
+        let p = Period::new(2026, 1).unwrap();
+        use crate::business::{stock_insert, StockKind, StockMove};
+        stock_insert(
+            &db,
+            &StockMove {
+                id: 0,
+                period: p,
+                biz_date: NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+                kind: StockKind::Purchase,
+                item: "ONLY".into(),
+                warehouse: String::new(),
+                batch_no: String::new(),
+                qty: m("10"),
+                price: m("10"),
+                amount: m("100"),
+                voucher_id: None,
+                memo: String::new(),
+            },
+        )
+        .unwrap();
+        let rows = abc_analysis(&db, p).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cum_pct, Money::from_i64(100));
+        assert_eq!(rows[0].class, "A", "唯一的正结存不该被归成 C 类");
     }
 
     /// 批次勾稽必须按期间截断：之前流水侧是全表扫，选 2026-01 会把 2026-12

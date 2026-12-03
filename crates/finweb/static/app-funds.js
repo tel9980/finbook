@@ -64,7 +64,7 @@ async function drawMeterTab(body) {
       </tr></thead><tbody>${rows || '<tr><td colspan="9" class="muted">本期还没有抄表记录</td></tr>'}</tbody></table>
       <h3 style="margin-top:14px">登记抄表</h3>
       <div class="toolbar">
-        <label>抄表日 <input type="date" id="mr-date" value="${esc(today())}" /></label>
+        <label>抄表日 <input type="date" id="mr-date" value="${esc(todayIn(state.current))}" /></label>
         <label>表号 <input id="mr-no" placeholder="如 DB-01" style="width:90px" /></label>
         <label>用量 <input id="mr-qty" placeholder="度/吨" style="width:80px" /></label>
         <label>含税单价 <input id="mr-price" placeholder="1.20" style="width:80px" /></label>
@@ -172,7 +172,7 @@ async function viewFunds(main) {
   if (tab === "daily") {
     body.className = "";
     const shift = (ds, n) => { const d = new Date(ds + "T00:00:00"); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
-    if (!state.fundsDate) state.fundsDate = today();
+    if (!state.fundsDate) state.fundsDate = todayIn(state.current);
     body.innerHTML = `<div class="toolbar">
         <label>日期 <input type="date" id="fd-date" value="${esc(state.fundsDate)}" /></label>
         <button class="btn sm ghost" id="fd-prev">« 前一日</button>
@@ -271,7 +271,7 @@ async function renderBudget(body) {
 async function renderAdvances(body) {
   body.className = "";
   body.innerHTML = `<div class="toolbar">
-      <label>日期 <input type="date" id="ad-date" value="${today()}" /></label>
+      <label>日期 <input type="date" id="ad-date" value="${todayIn(state.current)}" /></label>
       <label>借支人 <input id="ad-emp" style="width:90px" /></label>
       <label>事由 <input id="ad-purpose" style="width:150px" /></label>
       <label>金额 <input id="ad-amt" style="width:100px" /></label>
@@ -349,7 +349,7 @@ async function renderReceipts(body) {
     sel.disabled = !parties.length;
   };
   body.innerHTML = `<div class="toolbar">
-      <label>日期 <input type="date" id="rc-date" value="${today()}" /></label>
+      <label>日期 <input type="date" id="rc-date" value="${todayIn(state.current)}" /></label>
       <label>类型 <select id="rc-kind"><option value="receipt">收款</option><option value="payment">付款</option></select></label>
       <label>资金账户 <input id="rc-fund" value="" placeholder="默认100201" style="width:100px" /></label>
       <label>往来单位 <select id="rc-party" style="width:170px"></select></label>
@@ -365,10 +365,16 @@ async function renderReceipts(body) {
   bindSize($("#rc-size"), "receipt", PRINT_RECEIPT_FIELDS);
   $("#rc-new").onclick = async () => {
     if (!$("#rc-party").value) { toast("请选择往来单位", "err"); return; }
+    // 金额也在这里先拦一次：以前只校验了往来单位，没填金额就发出去，
+    // 弹回来的是服务端的「校验未通过：金额必须大于 0」—— 用户看着像系统报错，
+    // 其实是自己漏填了一格。本地能判的先本地判，服务端那条留作兜底。
+    const amt = $("#rc-amt").value.trim();
+    if (!amt) { $("#rc-amt").focus(); toast("请填写金额", "err"); return; }
+    if (!(Number(amt) > 0)) { $("#rc-amt").focus(); toast("金额必须大于 0", "err"); return; }
     try {
       const r = await postJson("/funds/receipts", {
         date: $("#rc-date").value, kind: kindSel(), fund_account: $("#rc-fund").value.trim(),
-        party: $("#rc-party").value, amount: $("#rc-amt").value.trim(), memo: $("#rc-memo").value.trim(),
+        party: $("#rc-party").value, amount: amt, memo: $("#rc-memo").value.trim(),
       });
       toast(`已保存为待审核单（审核后生成凭证并自动核销）`, "ok");
       $("#rc-amt").value = ""; $("#rc-memo").value = "";
@@ -415,7 +421,7 @@ async function renderReceipts(body) {
 async function renderTransfers(body) {
   body.className = "";
   body.innerHTML = `<div class="toolbar">
-      <label>日期 <input type="date" id="tf-date" value="${today()}" /></label>
+      <label>日期 <input type="date" id="tf-date" value="${todayIn(state.current)}" /></label>
       <label>转出 <select id="tf-from" style="width:190px"></select></label>
       <label>转入 <select id="tf-to" style="width:190px"></select></label>
       <label>金额 <input id="tf-amt" style="width:110px" /></label>
@@ -493,7 +499,7 @@ async function renderChecks(body) {
       <label>付款科目 <input id="ck-bank" value="100201" style="width:90px" /></label>
       <label>收款人 <input id="ck-payee" style="width:120px" /></label>
       <label>金额 <input id="ck-amt" style="width:100px" /></label>
-      <label>开出日 <input type="date" id="ck-date" value="${today()}" /></label>
+      <label>开出日 <input type="date" id="ck-date" value="${todayIn(state.current)}" /></label>
       <label>备注 <input id="ck-memo" style="width:110px" /></label>
       <button class="btn sm" id="ck-new">新增支票</button>
     </div><div id="ck-list" class="muted">加载中…</div>`;
@@ -537,7 +543,7 @@ async function renderCashShifts(body) {
   body.className = "";
   const canWrite = can("cashier_sign");
   body.innerHTML = `<div class="toolbar">
-      <label>日期 <input type="date" id="cs-date" value="${today()}" /></label>
+      <label>日期 <input type="date" id="cs-date" value="${todayIn(state.current)}" /></label>
       <label>接班人 <input id="cs-to" style="width:120px" placeholder="留空 = 待定" /></label>
       <label>备注 <input id="cs-memo" style="width:180px" /></label>
       <button class="btn sm primary" id="cs-new">新建交班单</button>
@@ -603,7 +609,7 @@ async function renderJournal(body) {
   if (!state.journalAcct) state.journalAcct = "1001";
   body.innerHTML = `<div class="toolbar">
       <label>科目 <input id="jn-acct" value="${esc(state.journalAcct)}" style="width:90px" /></label>
-      <label>日清日期 <input type="date" id="jn-date" value="${today()}" /></label>
+      <label>日清日期 <input type="date" id="jn-date" value="${todayIn(state.current)}" /></label>
       <button class="btn sm" id="jn-clear">标记日清</button>
       <button class="btn sm ghost" id="jn-unclear">取消日清</button>
       <button class="btn sm" id="jn-receipt">收款登记</button>
@@ -659,7 +665,7 @@ async function renderJournal(body) {
 async function renderCashCount(body) {
   body.className = "";
   body.innerHTML = `<div class="toolbar">
-      <label>日期 <input type="date" id="cc-date" value="${today()}" /></label>
+      <label>日期 <input type="date" id="cc-date" value="${todayIn(state.current)}" /></label>
       <label>科目 <input id="cc-acct" value="1001" style="width:90px" /></label>
       <label>实盘金额 <input id="cc-counted" style="width:110px" /></label>
       <label>备注 <input id="cc-memo" style="width:150px" /></label>
@@ -735,7 +741,7 @@ async function renderBills(body) {
       $all("[data-bill]").forEach((b) => b.onclick = () => openBillEditor(parseInt(b.dataset.bill, 10)));
       $all("[data-bill-act]").forEach((b) => b.onclick = async () => {
         try {
-          const r = await api(`/funds/bills/${b.dataset.billAct}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: b.dataset.to, date: today() }) });
+          const r = await api(`/funds/bills/${b.dataset.billAct}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: b.dataset.to, date: todayIn(state.current) }) });
           toast(r.voucher_id ? `已更新，生成凭证 #${r.voucher_id}` : "已更新", "ok"); loadBills();
         } catch (e) { toast(e.message, "err"); }
       });
@@ -747,7 +753,7 @@ async function renderBills(body) {
 }
 
 async function openBillEditor(id) {
-  let b = { id: 0, kind: "receivable", no: "", issue_date: today(), due_date: today(), counterpart: "", bank: "", amount: "0", status: "in_hand", memo: "" };
+  let b = { id: 0, kind: "receivable", no: "", issue_date: todayIn(state.current), due_date: todayIn(state.current), counterpart: "", bank: "", amount: "0", status: "in_hand", memo: "" };
   if (id) { try { const r = await api("/funds/bills"); b = (r.rows || []).find((x) => x.id === id) || b; } catch (e) { toast(e.message, "err"); return; } }
   const mask = modal(`
     <h3>${id ? "编辑票据" : "新增票据"}</h3>
@@ -820,7 +826,7 @@ async function renderLoans(body) {
 }
 
 async function openLoanEditor(id) {
-  let l = { id: 0, kind: "borrow", no: "", bank: "", principal: "0", rate_pct: "0", start_date: today(), end_date: today(), status: "active", memo: "" };
+  let l = { id: 0, kind: "borrow", no: "", bank: "", principal: "0", rate_pct: "0", start_date: todayIn(state.current), end_date: todayIn(state.current), status: "active", memo: "" };
   if (id) { try { const r = await api("/funds/loans"); l = (r.rows || []).find((x) => x.id === id) || l; } catch (e) { toast(e.message, "err"); return; } }
   const mask = modal(`
     <h3>${id ? "编辑融资" : "新增融资"}</h3>

@@ -3701,6 +3701,41 @@ const MUT = [
     to: "    if false {\n        return String::new();\n    }",
     cmd: ["test", "-p", "findb", "--lib", "scm2::tests::estimate_account_prefers_the_account_that_holds_the_stock"],
   },
+  {
+    name: "451 账龄参照日退回今天（跨期看报表显示「账龄 332 天」）",
+    file: "crates/findb/src/inventory2.rs",
+    from: "pub fn aging_ref_date(upto: Period) -> chrono::NaiveDate {\n    upto.last_day()\n}",
+    to: "pub fn aging_ref_date(_upto: Period) -> chrono::NaiveDate {\n    chrono::Local::now().date_naive()\n}",
+    cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::aging_uses_period_end_not_today"],
+  },
+  {
+    name: "452 ABC 分母把负结存也加进去（累计占比算出 1000%）",
+    file: "crates/findb/src/inventory2.rs",
+    from: "    let total: Money = aging\n        .iter()\n        .filter(|a| a.amount.is_positive())\n        .map(|a| a.amount)\n        .sum();",
+    to: "    let total: Money = aging.iter().map(|a| a.amount).sum();",
+    cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::abc_ignores_negative_balances_in_the_denominator"],
+  },
+  {
+    name: "453 ABC 把负结存也累加进累计（抵掉后面的正数）",
+    file: "crates/findb/src/inventory2.rs",
+    from: "        if !r.amount.is_positive() {\n            // 负结存 / 零结存：不占资金，占比无意义，标 C 但占比留 0 并让人去查\n            continue;\n        }",
+    to: "        if false {\n            continue;\n        }",
+    cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::abc_ignores_negative_balances_in_the_denominator"],
+  },
+  {
+    name: "454 ABC 只有一个正结存时不给它提 A（唯一存货被归成 C）",
+    file: "crates/findb/src/inventory2.rs",
+    from: "            top.class = \"A\".into();",
+    to: "            let _ = &mut *top;",
+    cmd: ["test", "-p", "findb", "--lib", "inventory2::tests::abc_promotes_the_only_positive_balance_to_a"],
+  },
+  {
+    name: "455 透支检查不看科目名单（实收资本贷方被当成银行户被花成负数）",
+    file: "crates/fincore/src/engine/validate.rs",
+    from: "        if !prior.contains_key(*code) {\n            continue;\n        }",
+    to: "        if false {\n            continue;\n        }",
+    cmd: ["test", "-p", "fincore", "--lib", "engine::validate::tests::non_cash_credit_is_not_reported_as_overdraft"],
+  },
 ];
 
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */

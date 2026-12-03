@@ -1096,7 +1096,7 @@ function openProdOrderEditor(reload, preset) {
   const mask = modal(`<h3>新建生产订单</h3>
     <div class="field"><label>产品编码 *</label><input id="pno-item" placeholder="如 140501" value="${esc(p.item_code || "")}" /></div>
     <div class="field"><label>数量 *</label><input id="pno-qty" value="${esc(p.qty || "1")}" /></div>
-    <div class="field"><label>日期</label><input type="date" id="pno-date" value="${today()}" /></div>
+    <div class="field"><label>日期</label><input type="date" id="pno-date" value="${todayIn(state.current)}" /></div>
     <div class="field"><label>工艺版本</label><select id="pno-ver" style="min-width:200px"><option value="">默认版本</option></select></div>
     <p class="muted" style="font-size:12px;margin:6px 0 0">填了产品编码会自动带出该产品的工艺版本；选哪一版，工序清单就按哪一版生成，报工与计件单价也按这一版算。没有工艺路线时订单照建，工序留空。</p>
     <div class="foot"><button class="btn primary" id="pno-save">创建</button><button class="btn ghost" id="pno-cancel">取消</button></div>`);
@@ -1137,7 +1137,7 @@ function openOutsourceEditor(reload) {
     <div class="field"><label>数量 *</label><input id="os-qty" value="1" /></div>
     <div class="field"><label>供应商编码 *</label><input id="os-sup" placeholder="如 S01" /></div>
     <div class="field"><label>供应商名称</label><input id="os-supn" /></div>
-    <div class="field"><label>日期</label><input type="date" id="os-date" value="${today()}" /></div>
+    <div class="field"><label>日期</label><input type="date" id="os-date" value="${todayIn(state.current)}" /></div>
     <p class="muted" style="font-size:12px;margin:6px 0 0">委外订单复用生产链：维护 BOM → 领料出库（发材料）→ 开工 → 确认加工费 → 完工入库。</p>
     <div class="foot"><button class="btn primary" id="os-save">创建</button><button class="btn ghost" id="os-cancel">取消</button></div>`);
   $("#os-cancel", mask).onclick = closeModal;
@@ -1173,7 +1173,7 @@ function openFeeEditor(order, reload) {
       <option value="3">3% 征收率发票（可抵 3%）</option>
       <option value="none">无票（不能抵，也不能税前扣除）</option>
     </select></div>
-    <div class="field"><label>日期</label><input type="date" id="fe-date" value="${today()}" /></div>
+    <div class="field"><label>日期</label><input type="date" id="fe-date" value="${todayIn(state.current)}" /></div>
     <div id="fe-cmp" class="muted" style="font-size:12px;line-height:1.7;margin:6px 0 0"></div>
     <p class="muted" style="font-size:12px;margin:6px 0 0">凭证：借 500102 生产成本-直接人工（<b>不含税</b>）/ 借 22210101 进项税额（有票才拆）/ 贷 应付账款（供应商辅助）；金额并入该订单人工要素，完工时随库存商品结转。</p>
     <div class="foot"><button class="btn primary" id="fe-save">确认</button><button class="btn ghost" id="fe-cancel">取消</button></div>`);

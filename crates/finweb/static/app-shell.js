@@ -121,7 +121,10 @@ function goView(id, opts = {}) {
   if (state.view === id && !opts.force) { renderMain(); return; }
   // 离开旧视图：存它的筛选/滚动
   const old = document.getElementById("main");
-  if (old) saveViewState(state.view, old);
+  // dropState：调用方已经决定「旧视图的筛选作废」（换期间就是换数据范围），
+  // 此时不能把旧节点上的筛选再存回去 —— 先清空、再在离开时存一遍，等于没清，
+  // 紧接着 restoreViewState 又把 2026-01 填回「从/至」，用户看到的是期间没跟着换。
+  if (old && !opts.dropState) saveViewState(state.view, old);
   state.view = id;
   if (!opts.fromPop) {
     // push 一条历史，后退键才有意义
@@ -1077,9 +1080,11 @@ function renderShell() {
   $("#period-sel").addEventListener("change", async (e) => {
     state.current = e.target.value;
     try { await api("/period", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ymm: ymm(e.target.value) }) }); } catch (err) {}
-    // 换期间 = 换数据范围，旧视图的筛选/页码不再适用：清掉快照重新起
+    // 换期间 = 换数据范围，旧视图的筛选/页码不再适用：清掉快照重新起。
+    // `dropState` 也传下去：不传的话 goView 会先把旧节点上的「从 2026-01」
+    // 存回快照，紧跟着 restoreViewState 又把它填回来，期间等于没换。
     viewState[state.view] = null;
-    goView(state.view, { force: true });
+    goView(state.view, { force: true, dropState: true });
   });
   $("#logout").addEventListener("click", logout);
   $("#switch-book").addEventListener("click", async () => {

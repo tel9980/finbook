@@ -651,6 +651,70 @@ if (appSrc) {
   }
 }
 
+// --- ㉓ 返工页「没有返工单」时也必须把成本分析跑一遍 ---------------------------
+//
+// 实测（2026-12-03 网页端走查）：空账套/本期无返工单时，列表正确显示「这一期没有
+// 返工单。」，但下面「返工成本分析」那一格永远停在「加载中…」。根因是 load() 在
+// 空列表分支里直接 return，把末尾的 loadAnalysis() 跳过了 —— 而「本期 0 张、0 元」
+// 恰恰是最该看到数字的时候，停在一个转不完的圈上，人会以为是接口挂了。
+//
+// 判据：load() 的「没有返工单」分支里，return 之前必须出现 loadAnalysis()。
+if (appSrc) {
+  const rw = stripComments(fnBody("viewRework"));
+  if (!rw) {
+    bad++;
+    rule("viewRework() 不见了 —— 返工页空态是否跑成本分析的判定在它里面");
+  } else {
+    const m = /这一期没有返工单。[\s\S]{0,400}?return;/.exec(rw);
+    if (!m) {
+      bad++;
+      rule("viewRework() 里找不到「这一期没有返工单」的空分支 —— 改名请同步改本检查");
+    } else if (!/loadAnalysis\(\)/.test(m[0])) {
+      bad++;
+      rule(
+        "返工页没有返工单时直接 return，跳过了 loadAnalysis() —— 「返工成本分析」那一格" +
+          "\n    永远停在「加载中…」，用户以为接口挂了。修法：return 前先 await loadAnalysis();"
+      );
+    } else {
+      console.log("返工页：没有返工单时成本分析照样跑（不会停在加载中）");
+    }
+  }
+}
+
+// --- ㉒ 新建业务单据的默认日期必须跟随工作期间，不能用裸 today() ---------------
+//
+// 实测（2026-12-03 网页端走查）：用户翻到 2026-01 补录单据，日期框里却是今天
+// 2026-12-03。业务单据的期间是后端按 `Period::from_date(date)` 自己算的、前端传的
+// `period` 字段不参与判定，于是单子**静默记进了 202612**：用户点保存看到「已保存」，
+// 回到 2026-01 却找不到自己刚录的那张。
+//
+// 为什么凭证没这个问题：凭证那条路有校验（「凭证日期 X 不在所选期间 Y 内」），
+// 而业务单据一条校验都没有 —— 报错没有、凭据没有，只有月末对不上账时才显形。
+//
+// 判据只认两种写法，避免误伤合法的「今天」：
+//   ① `date: today()` —— 作为请求体/默认对象里的日期字段（「今天」按钮是
+//      `value = today()`，不含这个前缀，不会被拦）
+//   ② `type="date" ... value="${today()}"` —— 日期输入框的默认值
+// 正确写法是 todayIn(state.current)：今天落在工作期间内就给今天，否则给期间末日
+// （与后端 handlers::today_in 同口径）。
+if (appSrc) {
+  const lines = appSrc.split("\n");
+  let n = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const code = lines[i].replace(/\/\/[^\n]*/g, "");
+    if (/date:\s*today\(\)/.test(code) || /type="date"[^>]*value="\$\{today\(\)\}"/.test(code)) {
+      n++;
+      bad++;
+      console.log(
+        "FAIL 新建单据的默认日期用了裸 today()（" + ownerOf[i] + "）\n" +
+          "    翻到别的期间补单据时，日期还是今天 → 单子静默记进另一个期间，回到原期间找不到。" +
+          "\n    修法：改用 todayIn(state.current)（今天在期间内给今天，否则给期间末日）。"
+      );
+    }
+  }
+  if (n === 0) console.log("单据默认日期：跟随工作期间（todayIn），没有裸 today()");
+}
+
 // 视图函数「引用了作用域外变量」→ 浏览器里白屏，`node --check` 只验语法验不出来。
 // 这一项把函数原文抽出来给桩**真调用一次**，ReferenceError 当场就现形。
 // （v1.8.21 档案页的「显示停用」勾选框就是这么白屏的，靠 CI 的 Playwright 抓到。）

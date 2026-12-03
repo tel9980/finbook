@@ -41,7 +41,32 @@ function ymm(s) {
   return parseInt(y, 10) * 100 + parseInt(m, 10);
 }
 
+// 某期间的末日（YYYY-MM-DD）。p 接受 "2026-01" 或 "202601"。
+function periodLastDay(p) {
+  const key = String(p == null ? "" : p).replace(/[^0-9]/g, "").slice(0, 6);
+  if (key.length !== 6) return "";
+  const y = Number(key.slice(0, 4)), m = Number(key.slice(4));
+  if (!y || !m || m > 12) return "";
+  return `${key.slice(0, 4)}-${key.slice(4)}-${String(new Date(y, m, 0).getDate()).padStart(2, "0")}`;
+}
+
+// 新建业务单据的默认日期：今天落在工作期间内就用今天，否则用该期间末日。
+//
+// 必须跟随工作期间，不能用裸 today()：用户翻到上月补单据时，日期框默认是今天，
+// 而单据落账期间是 Period::from_date(date) 自己算出来的 —— 会静默记到**另一个
+// 期间**，用户回到本月找不到自己刚录的单。凭证那条路有校验（「凭证日期 X 不在
+// 所选期间 Y 内」），业务单据没有，所以这里必须给对。
+// 与后端 handlers::today_in 同口径。
+function todayIn(p) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const t = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const last = periodLastDay(p);
+  if (!last) return t;
+  return t.slice(0, 7) === last.slice(0, 7) ? t : last;
+}
+
 // Node 测试导出（浏览器中 typeof module === "undefined"，此分支不执行）
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { esc, fmt, fmtMoney, ymm };
+  module.exports = { esc, fmt, fmtMoney, ymm, periodLastDay, todayIn };
 }

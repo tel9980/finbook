@@ -142,6 +142,17 @@ const cases = [
     '    snap.fields[el.id] = el.value;',
     "㉑ saveViewState 存下 __bank 哨兵（进数据导入即被拽去银行对账）",
   ],
+  // v1.8.147 网页端走查：单据默认日期必须跟随工作期间
+  [
+    '      <label>日期 <input type="date" id="rc-date" value="${todayIn(state.current)}" /></label>',
+    '      <label>日期 <input type="date" id="rc-date" value="${today()}" /></label>',
+    "㉒ 收付款单默认日期用裸 today()（翻到上月补单据会静默记进本月）",
+  ],
+  [
+    '      await loadAnalysis();\n      return;',
+    '      return;',
+    "㉓ 返工页没有返工单时直接 return（「返工成本分析」永远停在加载中）",
+  ],
 ];
 /** 对换行不敏感地套用变异（源码是 CRLF，变异串按 LF 写） */
 function applyMut(src, from, to) {

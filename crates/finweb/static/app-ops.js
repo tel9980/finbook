@@ -57,7 +57,7 @@ async function viewWorkReport(main) {
     if (!o) { toast("请先选择生产订单", "err"); return; }
     if (!(await confirmDialog(`对 ${o.no} 领料出库？按 BOM × 计划量展开并生成领料凭证。`, true))) return;
     try {
-      const r = await postJson(`/prod/${o.id}/issue`, { date: today() });
+      const r = await postJson(`/prod/${o.id}/issue`, { date: todayIn(state.current) });
       toast(`已领料 ${r.items} 项物料，成本合计 ${r.total}`, "ok");
     } catch (e) { toast(e.message, "err"); }
   };
@@ -66,7 +66,7 @@ async function viewWorkReport(main) {
     if (!o) { toast("请先选择生产订单", "err"); return; }
     const qty = $("#wr-cq").value.trim();
     if (!(await confirmDialog(`完工入库 ${qty} 件？将推进订单状态并生成完工结转凭证。`, true))) return;
-    try { await postJson(`/prod/${o.id}/complete`, { qty, date: today() }); toast("已完工入库并结转成本", "ok"); reloadView(); } catch (e) { toast(e.message, "err"); }
+    try { await postJson(`/prod/${o.id}/complete`, { qty, date: todayIn(state.current) }); toast("已完工入库并结转成本", "ok"); reloadView(); } catch (e) { toast(e.message, "err"); }
   };
   $("#wr-bom").onclick = () => {
     const o = selOrder();
@@ -125,7 +125,7 @@ async function viewWorkReport(main) {
       <div class="field"><label>检验数量 *</label><input id="qc-insp" value="${esc(String($("#wr-cq").value || "0"))}" /></div>
       <div class="field"><label>不合格数（0 = 全合格）</label><input id="qc-fail" value="0" /></div>
       <div class="field"><label>处置（不合格 &gt; 0 必选）</label><select id="qc-disp"><option value="">—</option><option value="rework">返修</option><option value="scrap">报废（扣减计划量）</option><option value="concession">让步接收</option></select></div>
-      <div class="field"><label>日期</label><input id="qc-date" value="${today()}" /></div>
+      <div class="field"><label>日期</label><input id="qc-date" value="${todayIn(state.current)}" /></div>
       <div class="field"><label>备注</label><input id="qc-memo" /></div>
       <div class="foot"><button class="btn primary" id="qc-save">保存检验单</button><button class="btn ghost" id="qc-cancel">取消</button></div>`);
     $("#qc-cancel", m).onclick = closeModal;
@@ -241,13 +241,8 @@ function prevPeriod(p) {
   return `${py}-${String(pm).padStart(2, "0")}`;
 }
 
-// 某期间的末日（YYYY-MM-DD）：新建业务单据时默认日期用当前浏览期间，
-// 用 today() 会在跨期浏览时与所属期间不一致，生成凭证被引擎拒绝。
-function periodLastDay(p) {
-  const [y, m] = String(p).split("-").map(Number);
-  const last = new Date(y, m, 0).getDate();
-  return `${y}-${String(m).padStart(2, "0")}-${String(last).padStart(2, "0")}`;
-}
+// 某期间的末日与「默认业务日期」统一在 util.js（periodLastDay / todayIn）——
+// 这两个函数有 30+ 个调用点分散在 8 份脚本里，各写一份迟早一边改了另一边没改。
 
 // ===========================================================================
 // 科目日报表
@@ -771,7 +766,7 @@ async function viewAssets(main) {
       $("#ac-save", m).onclick = async () => {
         const lines = $all(".ac-f", m).map((x) => ({ asset_id: parseInt(x.dataset.id, 10), found: x.checked }));
         try {
-          const r = await post("/assets/counts", { period: parseInt(periodOf(), 10), date: today(), memo: $("#ac-memo", m).value.trim(), lines });
+          const r = await post("/assets/counts", { period: parseInt(periodOf(), 10), date: todayIn(state.current), memo: $("#ac-memo", m).value.trim(), lines });
           if (await confirmDialog(`盘点单 ${r.no} 已保存，立即过账（盘亏置停用）？`, false)) {
             const pr = await post(`/assets/counts/${r.id}/post`, {});
             toast(`已过账，盘亏 ${pr.lost} 张`, "ok");

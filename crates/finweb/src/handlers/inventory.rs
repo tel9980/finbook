@@ -196,11 +196,20 @@ pub(super) async fn get_inv_aging(
 pub(super) async fn get_abc(
     State(state): State<Arc<WebState>>,
     user: CurrentUser,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     user.require(Perm::Report)?;
     let db = &user.db;
-    let rows = findb::inventory2::abc_analysis(db, current_period(&state, &user))?;
-    Ok(Json(serde_json::json!({ "rows": rows })))
+    // 与账龄分析同样支持 ?period=：同一个屏幕上的两张表必须看同一期，
+    // 账龄能选期间、ABC 却固定当前期，用户切了期间只会以为「ABC 数据不对」。
+    let period = q
+        .get("period")
+        .and_then(|s| parse_period(s))
+        .unwrap_or_else(|| current_period(&state, &user));
+    let rows = findb::inventory2::abc_analysis(db, period)?;
+    Ok(Json(
+        serde_json::json!({ "rows": rows, "period": period.ymm() }),
+    ))
 }
 
 pub(super) async fn assemble_endpoint(

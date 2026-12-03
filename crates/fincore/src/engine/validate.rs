@@ -397,6 +397,17 @@ pub fn cash_overdraft(
     let mut codes: Vec<&&str> = net.keys().collect();
     codes.sort();
     for code in codes {
+        // 只看调用方点名的科目。`prior` 里装的是"本张凭证涉及且确实是银行/现金"
+        // 的那几个明细科目（见仓储层 `vouchers::save_on` 的候选过滤）；不在里面的
+        // 科目（实收资本 4001、应付账款 2202 之类）虽然也可能出现"贷方大于借方"，
+        // 但那是正常记账方向，跟"账户被花成负数"毫无关系。
+        //
+        // 这里曾经漏了这道，空账套录第一张「借 1001 / 贷 4001」凭证就会报
+        // 「科目 4001 本张凭证净付出 50.00 … 会变成 -50.00」——把实收资本当成
+        // 被透支的银行户，会计看了只会怀疑系统坏了。
+        if !prior.contains_key(*code) {
+            continue;
+        }
         let delta = net[*code];
         if !delta.is_negative() {
             continue;
@@ -610,6 +621,34 @@ mod tests {
             hard.iter().collect::<Vec<_>>()
         );
         assert!(!hard.is_empty(), "强控模式下必须拦住");
+    }
+
+    /// 不是银行/现金的科目一律不判透支：实收资本、应付账款「贷方大于借方」是正常方向
+    ///
+    /// 空账套录第一张「借 1001 / 贷 4001」凭证时曾报「科目 4001 … 会变成 -50.00」，
+    /// 把实收资本当成被透支的银行户。仓储层只把真正的 bank/cash 科目传进 `prior`，
+    /// 引擎必须照这份名单来，不能自己按净额正负去猜。
+    #[test]
+    fn non_cash_credit_is_not_reported_as_overdraft() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        let mut v = Voucher::new(Period::new(2026, 1).unwrap(), d, "记", 5);
+        v.push_entry(Entry {
+            debit: Money::parse("50").unwrap(),
+            ..Entry::new(1, "1001", "投入资本")
+        });
+        v.push_entry(Entry {
+            credit: Money::parse("50").unwrap(),
+            ..Entry::new(2, "4001", "投入资本")
+        });
+        let mut prior = std::collections::HashMap::new();
+        prior.insert("1001".to_string(), Money::ZERO);
+
+        let iss = cash_overdraft(&v, &prior, true);
+        assert!(
+            iss.all().is_empty(),
+            "实收资本贷方不该被当成透支：{:?}",
+            iss.all()
+        );
     }
 
     /// 余额够时不能误报：此前 50000、本次付 8000，还剩 42000
