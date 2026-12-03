@@ -500,6 +500,31 @@ for (const m of rustList.cases) {
 }
 console.log(`mutate-rust：${rustList.cases.length} 条变异，全部仍能在源码里定位`);
 
+// ---- 2.44 分片里的变异必须逐条还原 -------------------------------------------
+//
+// v1.8.147 的 `Mutation shard 2/8` 红过一次，报「㊲ 多维损益不剔除结转损益凭证
+// (1 passed)」，本地单跑 5 次却全是 `1 failed`。根因不在测试强度：同分片第 7 条
+// 是「⑱ 余额快照缓存的键忽略写入计数」，把 `cache_key` 里的写入计数换成 0；
+// 而脚本原来只在**整个分片**跑完时 `restoreAll()`，于是这条改动一直留在盘上，
+// 轮到第 17 条㊲（把 `exclude_carry` 改成 false）时，查询正好命中测试早先缓存
+// 的那份（结转凭证入账前的）快照，部门行没被打散，测试就绿了。
+// 两条各自都能被拦下，叠在一起互相掩盖 —— 这是工具的隔离缺陷，不是用例不够严。
+//
+// 修法是把每条变异的循环体包进 `try { … } finally { restoreAllForNextCase(); }`。
+// 这条守卫盯的就是那个 finally：它一旦被挪到循环外，上面的掩盖会静默复发。
+const rustMutSrc = fs.readFileSync("tools/mutate-rust.js", "utf8");
+if (!/finally\s*\{\s*restoreAllForNextCase\(\)\s*;\s*\}/.test(rustMutSrc)) {
+  console.log(
+    "FAIL mutate-rust 的每条变异没有各自还原源码（缺 finally { restoreAllForNextCase(); }）——\n" +
+      "     同分片的多条变异会叠加，后一条被前一条掩盖，报「(1 passed)」却被当成测试不够严",
+  );
+  bad++;
+}
+if (!/function restoreAllForNextCase\(\)/.test(rustMutSrc)) {
+  console.log("FAIL mutate-rust 找不到 restoreAllForNextCase() —— 逐条还原的实现被删了");
+  bad++;
+}
+
 // ---- 2.45 Windows 构建只在打 tag 时做，push 上只 check ----------------------
 //
 // v1.8.32 把 ci.yml 里那个完整的 release 交叉编译换成了 `cargo check`：

@@ -3866,6 +3866,23 @@ function restoreAll() {
   for (const [f, s] of backups) fs.writeFileSync(f, s);
   if (fs.existsSync(LOCK)) fs.unlinkSync(LOCK);
 }
+// 每条变异跑完立刻把**整个工作区**还原，不是等整个分片结束。
+//
+// 为什么必须逐条还原（v1.8.147 的真教训）：分片里 58 条变异是串行施加到同一份
+// 工作区上的。原来只在 finally 里 restoreAll()，于是第 7 条（「⑱ 余额快照缓存的
+// 键忽略写入计数」把 balances.rs 的 total_changes() 换成 0）留下的改动，到第 17 条
+// 还在盘上。第 17 条（「㊲ 多维损益不剔除结转损益凭证」）本意是让查询重新包含结转
+// 凭证，可坏掉的缓存键让它在结转凭证入账**之前**就命中了一份旧快照 —— 测试于是
+// 看见「部门行没被打散」，报 1 passed，CI 判「变异被放过」。
+//
+// 两条变异各自都能被拦下（本地单跑 5 次全是 1 failed），叠在一起却互相抵消。
+// 这类串味只有「一条一群文件、跑完就复原」才能杜绝；也顺带让「某条变异留下编译
+// 中间态、影响下一条」这类问题一起消失。18 个文件写一遍只要几毫秒，不值得省。
+function restoreAllForNextCase() {
+  for (const [f, s] of backups) {
+    if (fs.readFileSync(f, "utf8") !== s) fs.writeFileSync(f, s);
+  }
+}
 if (!process.argv.includes("--list")) {
   const lock = {};
   for (const [f, s] of backups) lock[f] = Buffer.from(s, "utf8").toString("base64");
@@ -3899,58 +3916,67 @@ let bad = 0;
 let notRun = 0;
 try {
   for (const m of RUN) {
-    const src = backups.get(m.file);
-    const { out: mutated, ok } = applyMut(src, m.from, m.to);
-    if (!ok) {
-      console.log("!! 变异未生效（源码已变，测试失效）：" + m.name);
-      bad++;
-      continue;
-    }
-    fs.writeFileSync(m.file, mutated);
-    let out = "";
+    // 每条变异都在自己的 try/finally 里跑：不管它是被拦下、被放过、编译不过、
+    // 超时被杀，还是走到 continue，下一轮开始前工作区一定是干净的。
+    // 这就是 v1.8.147 那次「两条变异互相掩盖」的修法，理由见 restoreAllForNextCase。
     try {
-      out = execFileSync("cargo", m.cmd, {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        maxBuffer: 64 * 1024 * 1024,
-        timeout: CASE_TIMEOUT_MS,
-      });
-    } catch (e) {
-      // 超时被杀：这条变异既没被拦下也没被放过，是「测试跑不完」——单独说清楚，
-      // 否则会掉进下面的「测试根本没跑」，让人以为只是命令写错了。
-      if (e.code === "ETIMEDOUT") {
+      const src = backups.get(m.file);
+      const { out: mutated, ok } = applyMut(src, m.from, m.to);
+      if (!ok) {
+        console.log("!! 变异未生效（源码已变，测试失效）：" + m.name);
         bad++;
-        console.log(
-          `!! 单条变异超过 ${CASE_TIMEOUT_MS / 60000} 分钟被杀（测试可能死循环）  ${m.name}`,
-        );
         continue;
       }
-      // `cargo` 不在 PATH（常见于直接 `node tools/mutate-rust.js` 而没先 export
-      // PATH）会让每条变异都报「测试根本没跑」，看着像 58 条全废——直接说清楚。
-      if (e.code === "ENOENT" || /ENOENT/.test(String(e.message || ""))) {
-        console.log(
-          "!! 找不到 cargo —— 先 export PATH=\"$HOME/.cargo/bin:$PATH\"（或 CARGO_HOME 所在目录）再跑",
-        );
-        process.exit(2);
+      // 上一轮已经把整个工作区复原了（见 restoreAllForNextCase 的注释）；
+      // 这里再从内存里的干净原文写一次，保证「盘上只有这一条变异」。
+      fs.writeFileSync(m.file, mutated);
+      let out = "";
+      try {
+        out = execFileSync("cargo", m.cmd, {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: CASE_TIMEOUT_MS,
+        });
+      } catch (e) {
+        // 超时被杀：这条变异既没被拦下也没被放过，是「测试跑不完」——单独说清楚，
+        // 否则会掉进下面的「测试根本没跑」，让人以为只是命令写错了。
+        if (e.code === "ETIMEDOUT") {
+          bad++;
+          console.log(
+            `!! 单条变异超过 ${CASE_TIMEOUT_MS / 60000} 分钟被杀（测试可能死循环）  ${m.name}`,
+          );
+          continue;
+        }
+        // `cargo` 不在 PATH（常见于直接 `node tools/mutate-rust.js` 而没先 export
+        // PATH）会让每条变异都报「测试根本没跑」，看着像 58 条全废——直接说清楚。
+        if (e.code === "ENOENT" || /ENOENT/.test(String(e.message || ""))) {
+          console.log(
+            "!! 找不到 cargo —— 先 export PATH=\"$HOME/.cargo/bin:$PATH\"（或 CARGO_HOME 所在目录）再跑",
+          );
+          process.exit(2);
+        }
+        out = (e.stdout || "") + (e.stderr || "");
       }
-      out = (e.stdout || "") + (e.stderr || "");
-    }
-    const c = counts(out);
-    if (c.passed + c.failed === 0) {
-      // 编译失败也算"测试没跑"，但要区分开：编译不过本身就是一种拦截
-      const compileErr = /error\[E/.test(out);
-      console.log(
-        (compileErr ? "WARN 变异后编译不过  " : "!! 测试根本没跑      ") + m.name
-      );
-      if (!compileErr) notRun++;
-      else bad++;
-      continue;
-    }
-    if (c.failed > 0) {
-      console.log(`PASS 拦下了  ${m.name}   (${c.failed} failed / ${c.passed} passed)`);
-    } else {
-      bad++;
-      console.log(`FAIL 放过了  ${m.name}   (${c.passed} passed —— 测试没在守它该守的)`);
+      const c = counts(out);
+      if (c.passed + c.failed === 0) {
+        // 编译失败也算"测试没跑"，但要区分开：编译不过本身就是一种拦截
+        const compileErr = /error\[E/.test(out);
+        console.log(
+          (compileErr ? "WARN 变异后编译不过  " : "!! 测试根本没跑      ") + m.name
+        );
+        if (!compileErr) notRun++;
+        else bad++;
+        continue;
+      }
+      if (c.failed > 0) {
+        console.log(`PASS 拦下了  ${m.name}   (${c.failed} failed / ${c.passed} passed)`);
+      } else {
+        bad++;
+        console.log(`FAIL 放过了  ${m.name}   (${c.passed} passed —— 测试没在守它该守的)`);
+      }
+    } finally {
+      restoreAllForNextCase();
     }
   }
 } finally {
